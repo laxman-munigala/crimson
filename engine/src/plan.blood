@@ -1,0 +1,325 @@
+/// Turning a checked strategy into columns and signals for one ticker.
+namespace bt
+
+/// The bars one ticker trades, plus every other timeframe or ticker its indicators read.
+pub struct Market {
+    pub ticker: str
+    pub base: Bars
+    pub base_tf: i64
+    pub frames: Vec<Frame>
+}
+
+/// A timeframe an indicator reads. An empty ticker means the one being traded.
+@derive(Eq)
+pub struct FrameKey {
+    pub ticker: str
+    pub tf: i64
+}
+
+pub struct Frame {
+    pub ticker: str
+    pub tf: i64
+    pub bars: Bars
+}
+
+pub struct Signals {
+    pub long_entry: Vec<bool>
+    pub long_exit: Vec<bool>
+    pub short_entry: Vec<bool>
+    pub short_exit: Vec<bool>
+}
+
+@derive(Copy, Eq)
+pub enum LevelKind { Off, Percent, Distance, Price, R }
+
+/// A stop or target rule with its expression already worked out for every bar.
+pub struct LevelCol {
+    pub kind: LevelKind
+    pub value: f64
+    pub col: Vec<f64>
+}
+
+pub struct Plan {
+    pub signals: Signals
+    pub long_stop: LevelCol
+    pub long_target: LevelCol
+    pub short_stop: LevelCol
+    pub short_target: LevelCol
+}
+
+/// Indicator columns lined up with the base bars, shared by every run that needs them.
+pub struct Columns {
+    pub cols: Vec<Vec<f64>>
+    pub index: Map<str, u64>
+}
+
+priv fn drop_unfinished(move b: Bars) -> Bars {
+    let n = b.len()
+    if n > 0 && b.close_ts[n - 1] == std.i64.MAX {
+        b.ts.truncate(n - 1)
+        b.close_ts.truncate(n - 1)
+        b.open.truncate(n - 1)
+        b.high.truncate(n - 1)
+        b.low.truncate(n - 1)
+        b.close.truncate(n - 1)
+        b.volume.truncate(n - 1)
+        b.day.truncate(n - 1)
+        b.minute.truncate(n - 1)
+        b.session_open.truncate(n - 1)
+        b.session_close.truncate(n - 1)
+    }
+    b
+}
+
+priv fn build_frame(minute: Bars, daily: Bars, tf: i64, session: Session) -> Bars {
+    if tf == DAY_MINUTES { return daily.clone() }
+    if tf == WEEK_MINUTES { return resample_weekly(daily) }
+    resample(minute, tf, session)
+}
+
+/// Every timeframe and ticker a set of indicators reads, without repeats.
+pub fn frames_used(specs: Vec<IndSpec>) -> Vec<FrameKey> {
+    let out: Vec<FrameKey> = []
+    for s in specs {
+        let k = FrameKey { ticker: s.ticker.clone(), tf: s.tf }
+        if !out.contains(k) { out.push(k) }
+    }
+    out
+}
+
+priv fn frames_for(dir: str, ticker: str, label: str, session: Session, tfs: Vec<i64>, mut out: Vec<Frame>)
+    needs { std.sys.Fs } fails { BadInput }
+{
+    let intraday = false
+    let longer = false
+    for tf in tfs { if tf < DAY_MINUTES { intraday = true } else { longer = true } }
+    let minute = if intraday { load_bars(dir, ticker, "intraday")? } else { Bars.empty(0) }
+    let daily = if longer { load_bars(dir, ticker, "daily")? } else { Bars.empty(0) }
+    for tf in tfs {
+        if tf < DAY_MINUTES && tf % minute.step != 0 {
+            fail bad("timeframe", "$ticker has ${minute.step}-minute bars, so an intraday timeframe must be a multiple of that")
+        }
+    }
+    for tf in tfs { out.push(Frame { ticker: label.clone(), tf, bars: build_frame(minute, daily, tf, session) }) }
+}
+
+/// Load a ticker and build each timeframe that will be needed.
+pub fn load_market(dir: str, ticker: str, tf: i64, session: Session, used: Vec<FrameKey>) -> Market
+    needs { std.sys.Fs } fails { BadInput }
+{
+    let labels: Vec<str> = [""]
+    for k in used { if !labels.contains(k.ticker) { labels.push(k.ticker.clone()) } }
+    let frames: Vec<Frame> = []
+    for label in labels {
+        let tfs: Vec<i64> = []
+        if label.is_empty() { tfs.push(tf) }
+        for k in used { if k.ticker == label && !tfs.contains(k.tf) { tfs.push(k.tf) } }
+        frames_for(dir, if label.is_empty() { ticker } else { label }, label, session, tfs, mut frames)?
+    }
+    let base = drop_unfinished(frames[0].bars.clone())
+    if base.len() == 0 { fail bad("tickers", "$ticker has no bars in this session") }
+    Market { ticker: ticker.clone(), base, base_tf: tf, frames }
+}
+
+/// False for an index such as VIX, which has prices but never trades.
+pub fn is_tradable(m: Market) -> bool {
+    for v in m.base.volume { if v > 0.0 { return true } }
+    false
+}
+
+/// Two indicators with the same key have the same values, whatever a strategy calls them.
+priv fn spec_key(s: IndSpec) -> str {
+    let k = "${s.ticker}|${s.kind}|${s.tf}|${s.source}|${s.shift}"
+    for a in s.args { k.push("|${show_number(a)}") }
+    k
+}
+
+priv fn source_column(b: Bars, source: str) -> Vec<f64> {
+    match source {
+        "open" => b.open.clone(),
+        "high" => b.high.clone(),
+        "low" => b.low.clone(),
+        "volume" => b.volume.clone(),
+        "hl2" => {
+            let out = Vec.with_capacity<f64>(b.len())
+            for i in 0..b.len() { out.push((b.high[i] + b.low[i]) / 2.0) }
+            out
+        }
+        "hlc3" => {
+            let out = Vec.with_capacity<f64>(b.len())
+            for i in 0..b.len() { out.push((b.high[i] + b.low[i] + b.close[i]) / 3.0) }
+            out
+        }
+        _ => b.close.clone(),
+    }
+}
+
+priv fn compute(s: IndSpec, b: Bars) -> Vec<Vec<f64>> {
+    let p: u64 = if s.args.len() > 0 { s.args[0].to_u64() } else { 1 }
+    let arg1: f64 = if s.args.len() > 1 { s.args[1] } else { 1.0 }
+    let arg2: f64 = if s.args.len() > 2 { s.args[2] } else { 1.0 }
+    match s.kind {
+        "sma" => [sma(source_column(b, s.source), p)],
+        "ema" => [ema(source_column(b, s.source), p)],
+        "macd" => {
+            let Triple { a, b: signal, c } = macd(source_column(b, s.source), p, arg1.to_u64(), arg2.to_u64())
+            [a, signal, c]
+        }
+        "rsi" => [rsi(source_column(b, s.source), p)],
+        "stochastic" => {
+            let Pair { a, b: d } = stochastic(b.high, b.low, b.close, p, arg1.to_u64(), arg2.to_u64())
+            [a, d]
+        }
+        "roc" => [roc(source_column(b, s.source), p)],
+        "atr" => [atr(b.high, b.low, b.close, p)],
+        "atr_percent" => [atr_percent(b.high, b.low, b.close, p)],
+        "adr" => [adr(b.high, b.low, p)],
+        "adr_percent" => [adr_percent(b.high, b.low, p)],
+        "bbands" => {
+            let Triple { a, b: mid, c } = bbands(source_column(b, s.source), p, arg1)
+            [a, mid, c]
+        }
+        "vwap" => [vwap(b)],
+        "average_volume" => [sma(b.volume, p)],
+        "relative_volume" => [relative_volume(b.volume, p)],
+        "highest" => [highest(source_column(b, s.source), p)],
+        "lowest" => [lowest(source_column(b, s.source), p)],
+        "previous_day" => [b.open.clone(), b.high.clone(), b.low.clone(), b.close.clone()],
+        "opening_range" => {
+            let Pair { a, b: lo } = opening_range(b, s.args[0].to_i64())
+            [a, lo]
+        }
+        _ => [nans(b.len())],
+    }
+}
+
+priv fn shifted(x: Vec<f64>, by: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    for i in 0..x.len() { out.push(if i >= by { x[i - by] } else { std.f64.NAN }) }
+    out
+}
+
+priv fn frame_view(m: Market, s: IndSpec) -> view Bars from { m } {
+    if s.tf == m.base_tf && s.ticker.is_empty() { return m.base }
+    for f in m.frames { if f.tf == s.tf && f.ticker == s.ticker { return f.bars } }
+    m.base
+}
+
+/// One indicator's outputs, lined up with the base bars.
+priv fn build_indicator(m: Market, s: IndSpec) -> Vec<Vec<f64>> {
+    let bars = frame_view(m, s)
+    let own = compute(s, bars)
+    if s.shift > 0 { for i in 0..own.len() { own[i] = shifted(own[i], s.shift) } }
+    if s.kind == "previous_day" {
+        let idx = align_previous_day(bars.day, m.base.day)
+        for i in 0..own.len() { own[i] = take_aligned(own[i], idx) }
+    } else if s.tf != m.base_tf || !s.ticker.is_empty() {
+        let idx = align(bars.close_ts, m.base.close_ts)
+        for i in 0..own.len() { own[i] = take_aligned(own[i], idx) }
+    }
+    own
+}
+
+priv fn weekday_column(b: Bars) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(b.len())
+    for i in 0..b.len() {
+        // 1970-01-01 was a Thursday, day 4 of the week.
+        out.push(((day_number(b.day[i]) + 3) % 7 + 1).to_f64())
+    }
+    out
+}
+
+/// Work out each distinct indicator once, in parallel.
+pub fn build_columns(m: Market, specs: Vec<IndSpec>) -> Columns needs { std.tasks.Tasks } {
+    let index: Map<str, u64> = Map.new()
+    let minutes = Vec.with_capacity<f64>(m.base.len())
+    for x in m.base.minute { minutes.push(x.to_f64()) }
+    // Same order as builtin_columns().
+    let cols: Vec<Vec<f64>> = [
+        m.base.open.clone(), m.base.high.clone(), m.base.low.clone(), m.base.close.clone(),
+        m.base.volume.clone(), minutes, weekday_column(m.base),
+    ]
+    let todo: Vec<IndSpec> = []
+    let at = cols.len()
+    for s in specs {
+        let k = spec_key(s)
+        if index.contains(k) { continue }
+        index.insert(k, at)
+        at += if s.outputs.is_empty() { 1 } else { s.outputs.len() }
+        todo.push(s.clone())
+    }
+    let done = std.tasks.par_map_dynamic(todo, 1) { s => build_indicator(m, s) }
+    for group in move done { for col in move group { cols.push(col) } }
+    Columns { cols, index }
+}
+
+/// Which column each of a strategy's names refers to.
+pub fn make_scope(specs: Vec<IndSpec>, c: Columns) -> Scope {
+    let names: Map<str, u64> = Map.new()
+    let builtin = builtin_columns()
+    for i in 0..builtin.len() { names.insert(builtin[i].clone(), i) }
+    for s in specs {
+        let at = c.index.lookup(spec_key(s)) ?? 0
+        if s.outputs.is_empty() { names.insert(s.name.clone(), at) }
+        for i in 0..s.outputs.len() { names.insert("${s.name}.${s.outputs[i]}", at + i) }
+    }
+    Scope { names }
+}
+
+priv fn level_col(l: Option<Level>, scope: Scope, c: Columns, n: u64) -> LevelCol {
+    let none: Vec<f64> = []
+    match l {
+        .None => LevelCol { kind: .Off, value: 0.0, col: none },
+        .Some(level) => match level {
+            .Percent(value) => LevelCol { kind: .Percent, value: value / 100.0, col: none },
+            .R(value) => LevelCol { kind: .R, value, col: none },
+            .Distance(e) => LevelCol { kind: .Distance, value: 0.0, col: eval_column(e, scope, c.cols, n) },
+            .Price(e) => LevelCol { kind: .Price, value: 0.0, col: eval_column(e, scope, c.cols, n) },
+        },
+    }
+}
+
+priv fn side_level(s: Option<Side>, stop: bool, scope: Scope, c: Columns, n: u64) -> LevelCol {
+    match s {
+        .Some(side) => if stop { level_col(side.stop, scope, c, n) } else { level_col(side.target, scope, c, n) },
+        .None => LevelCol { kind: .Off, value: 0.0, col: [] },
+    }
+}
+
+priv fn side_rule(s: Option<Side>, entry: bool, scope: Scope, c: Columns, n: u64) -> Vec<bool> {
+    if s is .Some(side) {
+        if entry { return eval_cond(side.entry, scope, c.cols, n) }
+        if side.exit is .Some(x) { return eval_cond(x, scope, c.cols, n) }
+    }
+    Vec.filled(n, false)
+}
+
+/// Work out a strategy's signals and stop levels for every bar.
+pub fn make_plan(root: std.json.Value, st: Strategy, params: Map<str, f64>, m: Market, c: Columns) -> Plan fails { BadInput } {
+    let n = m.base.len()
+    let scope = make_scope(st.indicators, c)
+    if st.custom is .Some(cu) {
+        let input = CustomInput { bars: m.base, scope: scope.clone(), cols: c.cols }
+        let signals = custom_signals(cu.name, input, cu.params)?
+        let (stop, target) = shared_levels(root, params)?
+        return Plan {
+            signals,
+            long_stop: level_col(stop, scope, c, n),
+            long_target: level_col(target, scope, c, n),
+            short_stop: level_col(stop, scope, c, n),
+            short_target: level_col(target, scope, c, n),
+        }
+    }
+    Plan {
+        signals: Signals {
+            long_entry: side_rule(st.long, true, scope, c, n),
+            long_exit: side_rule(st.long, false, scope, c, n),
+            short_entry: side_rule(st.short, true, scope, c, n),
+            short_exit: side_rule(st.short, false, scope, c, n),
+        },
+        long_stop: side_level(st.long, true, scope, c, n),
+        long_target: side_level(st.long, false, scope, c, n),
+        short_stop: side_level(st.short, true, scope, c, n),
+        short_target: side_level(st.short, false, scope, c, n),
+    }
+}

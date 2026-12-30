@@ -1,0 +1,359 @@
+/// The `bt` command line of Crimson.
+namespace bt
+
+const HELP: str = """
+Crimson - backtest trading strategies on your own price data. Its command is bt.
+
+Usage:
+  bt run <strategy.json>       run a strategy and show its results
+  bt sweep <strategy.json>     try many parameter values and rank them
+  bt check <strategy.json>     check a strategy file without running it
+  bt report <result.json>      turn a saved `bt run` result into an HTML page
+  bt columns <strategy.json>   print bars, indicators and signals as CSV
+  bt data                      list the imported tickers
+  bt schema                    print the JSON Schema for strategy files
+
+Options:
+  --data <folder>       folder of imported bars (default: $$BT_DATA, or data)
+  --ticker <T>          use this ticker instead of the file's (repeat for more)
+  --from <date>         first day to trade, such as 2026-01-31, instead of the file's
+  --to <date>           last day to trade, instead of the file's
+  --timeframe <tf>      use bars of this size, such as 5m, 1h or 1d, instead of the file's
+  --param <name=value>  change one of the file's "params" (repeat for more)
+  --json                print JSON instead of tables
+  --summary             leave trades and daily equity out of the JSON
+  --out <file>          write to a file instead of the screen
+  --version             print the version
+
+Use - as the strategy file to read it from standard input.
+Exit codes: 0 worked, 1 could not read or write a file, 2 a mistake in the input.
+"""
+
+struct Options {
+    command: str = ""
+    file: str = ""
+    data: str = ""
+    tickers: Vec<str> = []
+    params: Vec<str> = []
+    from: str = ""
+    to: str = ""
+    timeframe: str = ""
+    json: bool = false
+    summary: bool = false
+    out: str = ""
+}
+
+priv fn parse_options(args: Vec<str>) -> Options fails { BadInput } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a.starts_with("--") {
+            if a == "--json" {
+                o.json = true
+                continue
+            }
+            if a == "--summary" {
+                o.summary = true
+                continue
+            }
+            if a != "--data" && a != "--ticker" && a != "--param" && a != "--from" && a != "--to" && a != "--timeframe" && a != "--out" { fail bad(a, "unknown option; see `bt --help`") }
+            if i >= args.len() { fail bad(a, "needs a value") }
+            let v = args[i].clone()
+            i += 1
+            match a {
+                "--data" => o.data = v,
+                "--ticker" => o.tickers.push(v),
+                "--param" => o.params.push(v),
+                "--from" => o.from = v,
+                "--to" => o.to = v,
+                "--timeframe" => o.timeframe = v,
+                _ => o.out = v,
+            }
+        } else if o.command.is_empty() {
+            o.command = a
+        } else if o.file.is_empty() {
+            o.file = a
+        } else {
+            fail bad(a, "unexpected extra argument; see `bt --help`")
+        }
+    }
+    o
+}
+
+struct Loaded {
+    raw: str
+    root: std.json.Value
+    params: Map<str, f64>
+}
+
+priv fn read_input(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { BadInput, std.sys.IoError } {
+    let help = "is not valid UTF-8 text"
+    if path == "-" {
+        let bytes = std.sys.Stdio.read_all_bytes(100000000)?
+        return bytes.to_str() catch { std.Malformed { .. } => fail bad("input", help) }
+    }
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail bad(path, help),
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+    }
+}
+
+/// The strategy with another timeframe. Indicators with a "timeframe" of their own keep it.
+priv fn with_timeframe(root: std.json.Value, tf: str) -> std.json.Value fails { BadInput } {
+    let _ = parse_timeframe(tf, "--timeframe")?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != "timeframe" { w.field_raw(keys.get(i), "${values.get(i)}") catch { std.json.Bad { .. } => fail bad("strategy", "is not valid JSON") } }
+        }
+    }
+    w.field_str("timeframe", tf)
+    w.end_object()
+    std.json.Value.parse(std.json.Writer.finish(move w)) catch { std.json.Bad { .. } => fail bad("strategy", "is not valid JSON") }
+}
+
+/// Read a strategy file and apply --timeframe and --param.
+priv fn load_strategy(o: Options) -> Loaded needs { std.sys.Fs, std.sys.Stdio } fails { BadInput, std.sys.IoError } {
+    if o.file.is_empty() { fail bad("file", "give a strategy file, such as `bt ${o.command} strategy.json`") }
+    let raw = read_input(o.file)?
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail bad("strategy", "is not valid JSON; look for a missing comma, quote or bracket")
+    }
+    if !root.is_object() { fail bad("strategy", "must be a JSON object") }
+    if !o.timeframe.is_empty() { root = with_timeframe(root, o.timeframe)? }
+    let params = parse_params(root)?
+    for p in o.params {
+        let at = p.find("=") catch { NotFound { .. } => fail bad("--param", "write name=value, got \"$p\"") }
+        let name = p[..at].clone()
+        if !params.contains(name) { fail bad("--param", "\"$name\" is not in the file's \"params\"") }
+        let v = std.num.parse_f64(p[at + 1..]) catch { _ => fail bad("--param", "\"$p\" does not end in a number") }
+        params.insert(name, v)
+    }
+    Loaded { raw, root, params }
+}
+
+/// Apply --ticker, --from and --to.
+priv fn with_options(move st: Strategy, o: Options) -> Strategy fails { BadInput } {
+    if o.tickers.len() > 0 {
+        st.tickers = []
+        for t in o.tickers {
+            if t == "*" && o.tickers.len() == 1 {
+                st.tickers.push(t.clone())
+                continue
+            }
+            let one = checked_ticker(t, "--ticker")?
+            if st.tickers.contains(one) { fail bad("--ticker", "$one is given twice") }
+            st.tickers.push(one)
+        }
+    }
+    if !o.from.is_empty() { st.from = parse_date(o.from, "--from")? }
+    if !o.to.is_empty() { st.to = parse_date(o.to, "--to")? }
+    if st.to < st.from { fail bad("--to", "the last day is before the first") }
+    st
+}
+
+priv fn emit(o: Options, text: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if o.out.is_empty() {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+    } else {
+        std.sys.Fs.write_atomic(o.out, text)?
+    }
+}
+
+/// Quote text for a shell when it has anything but plain characters.
+priv fn shell_quoted(s: str) -> str {
+    let plain = !s.is_empty()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !ok && c != '/' && c != '.' && c != '_' && c != '-' { plain = false }
+    }
+    if plain { s.clone() } else { "'${s.replace("'", "'\\''")}'" }
+}
+
+/// The command that sweeps the same file on the same data, tickers, dates and timeframe.
+priv fn sweep_hint(o: Options, dir: str) -> str {
+    let file = if o.file == "-" { "<strategy.json>" } else { shell_quoted(o.file) }
+    let out = "bin/bt sweep $file --data ${shell_quoted(dir)}"
+    for t in o.tickers { out.push(" --ticker ${shell_quoted(t)}") }
+    if !o.from.is_empty() { out.push(" --from ${o.from}") }
+    if !o.to.is_empty() { out.push(" --to ${o.to}") }
+    if !o.timeframe.is_empty() { out.push(" --timeframe ${o.timeframe}") }
+    out
+}
+
+priv fn run_command(o: Options, dir: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BadInput, std.sys.IoError, std.json.Bad } {
+    let l = load_strategy(o)?
+    let st = with_options(parse_strategy(l.root, l.params)?, o)?
+    let used = frames_used(st.indicators)
+    let runs: Vec<TickerRun> = []
+    for t in pick_tickers(dir, st)? {
+        let .Some(m) = open_market(dir, t, st, used)? else { continue }
+        runs.push(run_ticker(l.root, st, l.params, m)?)
+    }
+    if runs.is_empty() { fail bad("tickers", "none of the tickers can be traded") }
+    let combined = combine_runs(runs, st.year_days)
+    let text = if o.json { run_json(l.raw, st.tf_text, l.params, runs, combined, o.summary)? } else { run_text(st, l.params, if l.root.get_view("sweep").is_some() { sweep_hint(o, dir) } else { "" }, runs, combined) }
+    emit(o, text)?
+}
+
+priv fn sweep_command(o: Options, dir: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BadInput, std.sys.IoError, std.json.Bad } {
+    let l = load_strategy(o)?
+    let sw = parse_sweep(l.root, l.params)?
+    let st = with_options(parse_strategy(l.root, l.params)?, o)?
+    let r = run_sweep(dir, l.root, l.params, sw, st)?
+    let text = if o.json { sweep_json(l.raw, st, sw, r)? } else { sweep_text(st, sw, r) }
+    emit(o, text)?
+}
+
+priv fn check_command(o: Options) needs { std.sys.Fs, std.sys.Stdio } fails { BadInput, std.sys.IoError } {
+    let l = load_strategy(o)?
+    let st = with_options(parse_strategy(l.root, l.params)?, o)?
+    if st.custom is .Some(c) {
+        if !custom_names().contains(c.name) { fail bad("custom.name", "unknown strategy \"${c.name}\"; use one of: ${std.text.join(custom_names(), ", ")}") }
+    }
+    if l.root.get_view("sweep") is .Some(_) { let _ = make_combos(l.root, l.params, parse_sweep(l.root, l.params)?)? }
+    emit(o, if o.json { "{\"ok\":true}\n" } else { "${o.file} is valid\n" })?
+}
+
+priv fn columns_command(o: Options, dir: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BadInput, std.sys.IoError } {
+    let l = load_strategy(o)?
+    let st = with_options(parse_strategy(l.root, l.params)?, o)?
+    let tickers = pick_tickers(dir, st)?
+    if tickers.len() != 1 { fail bad("tickers", "pick one ticker with --ticker") }
+    let m = load_market(dir, tickers[0], st.tf, st.session, frames_used(st.indicators))?
+    emit(o, columns_csv(l.root, st, l.params, m)?)?
+}
+
+priv fn report_command(o: Options) needs { std.sys.Fs, std.sys.Stdio } fails { BadInput, std.sys.IoError } {
+    if o.file.is_empty() { fail bad("file", "give a result saved with `bt run --json --out result.json`") }
+    let raw = read_input(o.file)?
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail bad(o.file, "is not valid JSON") }
+    if v.get_view("engine").is_none() || v.get_view("results").is_none() {
+        fail bad(o.file, "is not a `bt run` result; save one with `bt run <strategy.json> --json --out result.json`")
+    }
+    emit(o, report_html(raw))?
+}
+
+priv fn data_command(o: Options, dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { BadInput, std.sys.IoError } {
+    require_bars(dir)?
+    let names = list_dir(dir)?
+    names.sort()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("files")
+    w.begin_array()
+    let rows: Vec<Vec<str>> = [["Ticker", "Bars", "Interval", "First day", "Last day", "Problems"]]
+    let problems = count_problems(dir)
+    for name in names {
+        for kind in ["intraday", "daily"] {
+            let suffix = ".$kind.bars"
+            if !name.ends_with(suffix) { continue }
+            let ticker = name[..name.len() - suffix.len()].clone()
+            let b = load_bars(dir, ticker, kind)?
+            let n = b.len()
+            if n == 0 { continue }
+            let bad_bars = problems.lookup("$kind.$ticker") ?? 0
+            let interval = if kind == "daily" { "1d" } else { "${b.step}m" }
+            rows.push([ticker.clone(), show_value(n.to_f64(), 0), interval.clone(), show_day(b.day[0]), show_day(b.day[n - 1]), show_value(bad_bars.to_f64(), 0)])
+            w.begin_object()
+            w.field_str("ticker", ticker)
+            w.field_str("interval", interval)
+            w.field_u64("bars", n)
+            w.field_str("first_day", show_day(b.day[0]))
+            w.field_str("last_day", show_day(b.day[n - 1]))
+            w.field_u64("problem_bars", bad_bars)
+            w.field_str("hash", show_hash(b.hash))
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    if rows.len() == 1 { fail bad("data", "every file in $dir is empty; $IMPORT_HINT") }
+    emit(o, if o.json { std.json.Writer.finish(move w) } else { table(rows, 1) })?
+}
+
+/// Problem bars per "kind.ticker" from the import manifest, or none when there is no manifest.
+priv fn count_problems(dir: str) -> Map<str, u64> needs { std.sys.Fs } {
+    let out: Map<str, u64> = Map.new()
+    let raw = std.sys.Fs.read_text(std.path.join(dir, "manifest.json")) ?? "{}"
+    let v = std.json.Value.parse(raw) ?? std.json.Value.Null
+    let .Some(p) = v.get_view("problems") else { return out }
+    for kind in ["intraday", "daily"] {
+        let .Some(list) = p.get_view(kind) else { continue }
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { break }
+            let .Some(t) = x.get_view("ticker") else { continue }
+            let key = "$kind.${t.as_str() ?? ""}"
+            out.insert(key.clone(), (out.lookup(key) ?? 0) + 1)
+        }
+    }
+    out
+}
+
+priv fn dispatch(o: Options, dir: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BadInput, std.sys.IoError, std.json.Bad } {
+    match o.command {
+        "run" => run_command(o, dir)?,
+        "sweep" => sweep_command(o, dir)?,
+        "check" => check_command(o)?,
+        "columns" => columns_command(o, dir)?,
+        "report" => report_command(o)?,
+        "data" => data_command(o, dir)?,
+        "schema" => emit(o, strategy_schema()?)?,
+        _ => fail bad(o.command, "unknown command; see `bt --help`"),
+    }
+}
+
+/// Report a mistake: as JSON on standard output with --json, else as a line on standard error.
+priv fn complain(json: bool, field: str, message: str) needs { std.sys.Stdio } {
+    if json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("error")
+        w.begin_object()
+        w.field_str("field", field)
+        w.field_str("message", message)
+        w.end_object()
+        w.end_object()
+        w.newline()
+        let _ = try std.sys.Stdio.write_out(std.json.Writer.finish(move w))
+    } else {
+        std.sys.Stdio.eprintln("error: $field: $message")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.is_empty() || args.contains("--help") || args.contains("-h") || args[0] == "help" {
+        let _ = try std.sys.Stdio.write_out(HELP)
+        return if args.is_empty() { 2 } else { 0 }
+    }
+    if args[0] == "--version" {
+        let _ = try std.sys.Stdio.write_out("bt $VERSION\n")
+        return 0
+    }
+    let json = args.contains("--json")
+    try {
+        let o = parse_options(args)?
+        let dir = if !o.data.is_empty() { o.data.clone() } else { std.sys.Env.var("BT_DATA") ?? "data" }
+        provide { std.tasks.PoolTasks } { dispatch(o, dir)? }
+        0
+    } catch {
+        BadInput { field, message } => {
+            complain(json, field, message)
+            2
+        }
+        std.sys.IoError { path, kind } => {
+            complain(json, path, "can't read or write this file (${std.text.show(kind)})")
+            1
+        }
+        std.json.Bad { .. } => {
+            complain(json, "output", "could not build the JSON output")
+            1
+        }
+    }
+}

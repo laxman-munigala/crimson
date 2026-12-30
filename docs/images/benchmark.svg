@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 420" width="1220" height="420" role="img" aria-label="1,000 backtests on 142,407 bars. time: Crimson 0.17 s, vectorbt 39 s, backtesting.py 80 s; memory: Crimson 186 MB, vectorbt 1,426 MB, backtesting.py 2,641 MB; size: Crimson 1.2 MB, vectorbt 628 MB, backtesting.py 155 MB" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono','Liberation Mono',monospace">
+<rect width="1220" height="420" rx="12" fill="#0a0a0a"/>
+<text x="50" y="60" font-size="26" fill="#f2f2f2" font-weight="700" text-anchor="start">1,000 pairs of averages, 142,407 one-minute bars</text>
+<text x="50" y="110" font-size="24" fill="#f2f2f2" font-weight="700" text-anchor="start">time</text>
+<text x="50" y="138" font-size="17" fill="#a3a3a3" font-weight="400" text-anchor="start">1,000 backtests, start to finish</text>
+<text x="50" y="182" font-size="19" fill="#f2f2f2" font-weight="700" text-anchor="start">Crimson</text>
+<text x="390" y="182" font-size="19" fill="#f2f2f2" font-weight="700" text-anchor="end">0.17 s</text>
+<path d="M50 192h1.0q1.0 0 1.0 1.0v14.0q0 1.0 -1.0 1.0h-1.0z" fill="#dc1f3a"/>
+<text x="50" y="244" font-size="19" fill="#a3a3a3" font-weight="400" text-anchor="start">vectorbt</text>
+<text x="390" y="244" font-size="19" fill="#f2f2f2" font-weight="400" text-anchor="end">39 s</text>
+<path d="M50 254h161.1q4 0 4 4v8q0 4 -4 4h-161.1z" fill="#8a8a8a"/>
+<text x="50" y="306" font-size="19" fill="#a3a3a3" font-weight="400" text-anchor="start">backtesting.py</text>
+<text x="390" y="306" font-size="19" fill="#f2f2f2" font-weight="400" text-anchor="end">80 s</text>
+<path d="M50 316h336.0q4 0 4 4v8q0 4 -4 4h-336.0z" fill="#8a8a8a"/>
+<text x="435" y="110" font-size="24" fill="#f2f2f2" font-weight="700" text-anchor="start">memory</text>
+<text x="435" y="138" font-size="17" fill="#a3a3a3" font-weight="400" text-anchor="start">most in use at once</text>
+<text x="435" y="182" font-size="19" fill="#f2f2f2" font-weight="700" text-anchor="start">Crimson</text>
+<text x="775" y="182" font-size="19" fill="#f2f2f2" font-weight="700" text-anchor="end">186 MB</text>
+<path d="M435 192h19.9q4 0 4 4v8q0 4 -4 4h-19.9z" fill="#dc1f3a"/>
+<text x="435" y="244" font-size="19" fill="#a3a3a3" font-weight="400" text-anchor="start">vectorbt</text>
+<text x="775" y="244" font-size="19" fill="#f2f2f2" font-weight="400" text-anchor="end">1,426 MB</text>
+<path d="M435 254h179.6q4 0 4 4v8q0 4 -4 4h-179.6z" fill="#8a8a8a"/>
+<text x="435" y="306" font-size="19" fill="#a3a3a3" font-weight="400" text-anchor="start">backtesting.py</text>
+<text x="775" y="306" font-size="19" fill="#f2f2f2" font-weight="400" text-anchor="end">2,641 MB</text>
+<path d="M435 316h336.0q4 0 4 4v8q0 4 -4 4h-336.0z" fill="#8a8a8a"/>
+<text x="820" y="110" font-size="24" fill="#f2f2f2" font-weight="700" text-anchor="start">size</text>
+<text x="820" y="138" font-size="17" fill="#a3a3a3" font-weight="400" text-anchor="start">on disk, with dependencies</text>
+<text x="820" y="182" font-size="19" fill="#f2f2f2" font-weight="700" text-anchor="start">Crimson</text>
+<text x="1160" y="182" font-size="19" fill="#f2f2f2" font-weight="700" text-anchor="end">1.2 MB</text>
+<path d="M820 192h1.0q1.0 0 1.0 1.0v14.0q0 1.0 -1.0 1.0h-1.0z" fill="#dc1f3a"/>
+<text x="820" y="244" font-size="19" fill="#a3a3a3" font-weight="400" text-anchor="start">vectorbt</text>
+<text x="1160" y="244" font-size="19" fill="#f2f2f2" font-weight="400" text-anchor="end">628 MB</text>
+<path d="M820 254h336.0q4 0 4 4v8q0 4 -4 4h-336.0z" fill="#8a8a8a"/>
+<text x="820" y="306" font-size="19" fill="#a3a3a3" font-weight="400" text-anchor="start">backtesting.py</text>
+<text x="1160" y="306" font-size="19" fill="#f2f2f2" font-weight="400" text-anchor="end">155 MB</text>
+<path d="M820 316h79.7q4 0 4 4v8q0 4 -4 4h-79.7z" fill="#8a8a8a"/>
+<text x="50" y="388" font-size="17" fill="#a3a3a3" font-weight="400" text-anchor="start">QQQ · Intel Core Ultra 9 185H, 22 threads · shorter is better</text>
+</svg>

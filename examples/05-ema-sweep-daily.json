@@ -1,0 +1,48 @@
+{
+  "$schema": "../docs/strategy.schema.json",
+  "name": "EMA cross",
+  "description": "Hold while the fast average is above the slow one. Made for bt sweep, which tries many pairs and tests the best on 2026.",
+  "tickers": [
+    "SPY",
+    "NVDA",
+    "TSLA"
+  ],
+  "timeframe": "1d",
+  "params": {
+    "fast": 20,
+    "slow": 50
+  },
+  "indicators": {
+    "fast": {
+      "type": "ema",
+      "period": "$fast"
+    },
+    "slow": {
+      "type": "ema",
+      "period": "$slow"
+    }
+  },
+  "entry": "fast crosses_above slow",
+  "exit": "fast crosses_below slow",
+  "sweep": {
+    "params": {
+      "fast": {
+        "from": 5,
+        "to": 50,
+        "step": 5
+      },
+      "slow": {
+        "from": 20,
+        "to": 200,
+        "step": 20
+      }
+    },
+    "where": [
+      "$fast < $slow"
+    ],
+    "rank_by": "sharpe",
+    "top": 10,
+    "min_trades": 5,
+    "test_from": "2026-01-01"
+  }
+}

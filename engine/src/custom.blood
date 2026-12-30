@@ -1,0 +1,69 @@
+/// Strategies written in Blood, for logic a rule file can't express.
+///
+/// To add one: write a function that fills in `Signals`, add it to `custom_names` and
+/// `custom_signals` below, and rebuild. A rule file then uses it with
+/// "custom": {"name": "...", "params": {...}}. Stops, sizing, costs and sessions still come
+/// from the rule file. A signal on bar `i` may only read bars up to `i`; it fills at the next open.
+namespace bt
+
+pub struct CustomInput {
+    pub bars: view Bars
+    pub scope: Scope
+    pub cols: view Vec<Vec<f64>>
+}
+
+/// A column by the name the rule file gave it, or `.None` when it isn't declared.
+pub fn CustomInput.column(c: CustomInput, name: str) -> Option<[f64]> from { c } {
+    match c.scope.names.lookup(name) {
+        .Some(at) => .Some(c.cols[at].view_of()),
+        .None => .None,
+    }
+}
+
+pub fn no_signals(n: u64) -> Signals {
+    Signals {
+        long_entry: Vec.filled(n, false),
+        long_exit: Vec.filled(n, false),
+        short_entry: Vec.filled(n, false),
+        short_exit: Vec.filled(n, false),
+    }
+}
+
+pub fn custom_names() -> Vec<str> { ["streak_reversal"] }
+
+priv fn param(params: Map<str, f64>, name: str, fallback: f64) -> f64 { params.lookup(name) ?? fallback }
+
+priv fn allow_params(params: Map<str, f64>, allowed: Vec<str>) fails { BadInput } {
+    for k in params.keys_view() {
+        if !allowed.contains(k) { fail bad("custom.params.$k", "unknown; allowed here: ${std.text.join(allowed, ", ")}") }
+    }
+}
+
+pub fn custom_signals(name: str, input: CustomInput, params: Map<str, f64>) -> Signals fails { BadInput } {
+    match name {
+        "streak_reversal" => streak_reversal(input, params)?,
+        _ => fail bad("custom.name", "unknown strategy \"$name\"; use one of: ${std.text.join(custom_names(), ", ")}"),
+    }
+}
+
+/// Buy after `streak` lower closes in a row, and sell on the first higher close.
+/// If the rule file declares an indicator called `trend`, only buy above it.
+priv fn streak_reversal(input: CustomInput, params: Map<str, f64>) -> Signals fails { BadInput } {
+    allow_params(params, ["streak"])?
+    let want = param(params, "streak", 3.0)
+    if want < 1.0 || want != want.floor() { fail bad("custom.params.streak", "must be a whole number of at least 1") }
+    let close: [f64] = input.bars.close
+    let out = no_signals(close.len())
+    let trend = input.column("trend")
+    let run: f64 = 0.0
+    for i in 1..close.len() {
+        run = if close[i] < close[i - 1] { run + 1.0 } else { 0.0 }
+        let above = match trend {
+            .Some(t) => close[i] > t[i],
+            .None => true,
+        }
+        out.long_entry[i] = run >= want && above
+        out.long_exit[i] = close[i] > close[i - 1]
+    }
+    out
+}

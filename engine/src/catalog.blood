@@ -1,0 +1,88 @@
+/// The one list of indicators, their settings and outputs. Validation, `bt schema` and the docs
+/// all read it, so they can't disagree.
+namespace bt
+
+pub struct Setting {
+    pub name: str
+    pub default: f64
+    pub whole: bool = true
+    pub about: str
+}
+
+pub struct Indicator {
+    pub kind: str
+    pub about: str
+    pub settings: Vec<Setting>
+    /// Names after the dot, such as `bands.upper`. Empty for a single-output indicator.
+    pub outputs: Vec<str>
+    /// The price column it reads by default, or "" when it always reads fixed columns.
+    pub source: str = ""
+    /// The timeframe it uses when none is given, or "" for the strategy's own.
+    pub timeframe: str = ""
+    /// False when the timeframe can't be changed.
+    pub any_timeframe: bool = true
+}
+
+priv fn period(n: f64) -> Setting { Setting { name: "period", default: n, about: "Number of bars" } }
+
+pub fn catalog() -> Vec<Indicator> {
+    [
+        Indicator { kind: "sma", about: "Simple moving average", settings: [period(20.0)], outputs: [], source: "close" },
+        Indicator { kind: "ema", about: "Exponential moving average", settings: [period(20.0)], outputs: [], source: "close" },
+        Indicator {
+            kind: "macd",
+            about: "MACD line, signal line and histogram",
+            settings: [
+                Setting { name: "fast", default: 12.0, about: "Fast average, in bars" },
+                Setting { name: "slow", default: 26.0, about: "Slow average, in bars" },
+                Setting { name: "signal", default: 9.0, about: "Signal average, in bars" },
+            ],
+            outputs: ["line", "signal", "histogram"],
+            source: "close",
+        },
+        Indicator { kind: "rsi", about: "Relative strength index, 0 to 100, Wilder smoothing", settings: [period(14.0)], outputs: [], source: "close" },
+        Indicator {
+            kind: "stochastic",
+            about: "Slow stochastic, 0 to 100",
+            settings: [
+                period(14.0),
+                Setting { name: "smooth", default: 3.0, about: "Smoothing of %K, in bars" },
+                Setting { name: "d", default: 3.0, about: "Average of %K that makes %D, in bars" },
+            ],
+            outputs: ["k", "d"],
+        },
+        Indicator { kind: "roc", about: "Rate of change over the period, in percent", settings: [period(10.0)], outputs: [], source: "close" },
+        Indicator { kind: "atr", about: "Average true range in dollars, counting gaps from the previous close, Wilder smoothing", settings: [period(14.0)], outputs: [] },
+        Indicator { kind: "atr_percent", about: "ATR as a percentage of the close", settings: [period(14.0)], outputs: [] },
+        Indicator { kind: "adr", about: "Average daily range in dollars: mean of high - low over completed days", settings: [period(20.0)], outputs: [], timeframe: "1d" },
+        Indicator { kind: "adr_percent", about: "Average daily range in percent: mean of (high / low - 1) x 100 over completed days", settings: [period(20.0)], outputs: [], timeframe: "1d" },
+        Indicator {
+            kind: "bbands",
+            about: "Bollinger Bands around a simple moving average",
+            settings: [
+                period(20.0),
+                Setting { name: "width", default: 2.0, whole: false, about: "Band distance in standard deviations" },
+            ],
+            outputs: ["upper", "middle", "lower"],
+            source: "close",
+        },
+        Indicator { kind: "vwap", about: "Volume-weighted average price since the first bar of the day. Intraday only", settings: [], outputs: [] },
+        Indicator { kind: "average_volume", about: "Simple average of volume", settings: [period(20.0)], outputs: [] },
+        Indicator { kind: "relative_volume", about: "Volume divided by the average volume of the bars before it", settings: [period(20.0)], outputs: [] },
+        Indicator { kind: "highest", about: "Highest value of the last bars, this bar included. Add \"shift\": 1 to leave this bar out", settings: [period(20.0)], outputs: [], source: "high" },
+        Indicator { kind: "lowest", about: "Lowest value of the last bars, this bar included. Add \"shift\": 1 to leave this bar out", settings: [period(20.0)], outputs: [], source: "low" },
+        Indicator { kind: "previous_day", about: "Prices of the previous trading day", settings: [], outputs: ["open", "high", "low", "close"], timeframe: "1d", any_timeframe: false },
+        Indicator {
+            kind: "opening_range",
+            about: "High and low of the first minutes of the regular session, once they are complete. Intraday only",
+            settings: [Setting { name: "minutes", default: 30.0, about: "Length of the range; a multiple of the timeframe" }],
+            outputs: ["high", "low"],
+            any_timeframe: false,
+        },
+    ]
+}
+
+/// Columns every strategy can use without declaring an indicator.
+pub fn builtin_columns() -> Vec<str> { ["open", "high", "low", "close", "volume", "minute", "weekday"] }
+
+pub fn source_names() -> Vec<str> { ["open", "high", "low", "close", "volume", "hl2", "hlc3"] }

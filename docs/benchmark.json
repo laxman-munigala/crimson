@@ -1,0 +1,79 @@
+{
+  "machine": {
+    "processor": "Intel(R) Core(TM) Ultra 9 185H",
+    "cores": 22,
+    "system": "Linux-7.0.0-56-generic-x86_64-with-glibc2.43",
+    "python": "3.14.4"
+  },
+  "ticker": "QQQ",
+  "versions": {
+    "bt": "0.1.0",
+    "vectorbt": "1.2.3",
+    "backtesting.py": "0.6.6"
+  },
+  "size_mb": {
+    "bt": 1.2,
+    "vectorbt": 627.9,
+    "backtesting.py": 154.5
+  },
+  "packages": {
+    "bt": 0,
+    "vectorbt": 68,
+    "backtesting.py": 14
+  },
+  "jobs": {
+    "one": {
+      "bt": {
+        "seconds": 0.042103209998458624,
+        "whole_seconds": 0.042103209998458624,
+        "memory_mb": 67.03515625,
+        "end_equity": 71690.73621494742,
+        "bars": 142407
+      },
+      "vectorbt": {
+        "seconds": 0.19203664499218576,
+        "whole_seconds": 4.444164846005151,
+        "memory_mb": 464.40625,
+        "end_equity": 71690.7362149474,
+        "bars": 142407.0
+      },
+      "backtesting.py": {
+        "seconds": 0.5260939170111669,
+        "whole_seconds": 1.1395032020081999,
+        "memory_mb": 167.0078125,
+        "end_equity": 71690.7362149441,
+        "bars": 142407.0
+      }
+    },
+    "sweep": {
+      "bt": {
+        "seconds": 0.17239768900617491,
+        "whole_seconds": 0.17239768900617491,
+        "memory_mb": 185.72265625,
+        "end_equity": 119310.69223113831,
+        "bars": null
+      },
+      "vectorbt": {
+        "seconds": 34.17174466898723,
+        "whole_seconds": 38.76655084700906,
+        "memory_mb": 1426.27734375,
+        "end_equity": 119310.6922311383,
+        "bars": 142407.0
+      },
+      "backtesting.py": {
+        "seconds": 79.16038613799901,
+        "whole_seconds": 79.811586197,
+        "memory_mb": 2641.49609375,
+        "end_equity": 119251.19818113765,
+        "bars": 142407.0
+      },
+      "bt, one core": {
+        "seconds": 1.0489402050006902,
+        "whole_seconds": 1.0489402050006902,
+        "memory_mb": 161.03125,
+        "end_equity": 119310.69223113831,
+        "bars": null
+      }
+    }
+  }
+}

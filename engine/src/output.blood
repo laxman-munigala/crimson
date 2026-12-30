@@ -1,0 +1,282 @@
+/// Results as JSON for programs and as tables for people.
+namespace bt
+
+pub const VERSION: str = "0.1.0"
+
+pub struct TickerRun {
+    pub ticker: str
+    pub hash: u64
+    pub result: SimResult
+    pub metrics: Metrics
+    /// Entry and exit times, in step with the trades.
+    pub times: Vec<TradeTime>
+    pub warnings: Vec<str>
+}
+
+@derive(Copy)
+pub struct TradeTime {
+    pub entry_day: i64
+    pub entry_minute: i64
+    pub exit_day: i64
+    pub exit_minute: i64
+}
+
+priv fn two(mut s: str, x: i64) {
+    if x < 10 { s.push("0") }
+    s.push_i64(x)
+}
+
+/// 20261102 to "2026-11-02".
+pub fn show_day(day: i64) -> str {
+    let s = ""
+    s.push_i64(day / 10000)
+    s.push("-")
+    two(mut s, day / 100 % 100)
+    s.push("-")
+    two(mut s, day % 100)
+    s
+}
+
+/// A market date and time such as "2026-11-02T09:35".
+pub fn show_time(day: i64, minute: i64) -> str {
+    let s = show_day(day)
+    s.push("T")
+    two(mut s, minute / 60)
+    s.push(":")
+    two(mut s, minute % 60)
+    s
+}
+
+pub fn show_hash(h: u64) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    for i in 0..16u64 {
+        let at = (h >> (60 - i * 4)) & 15
+        s.push(digits[at..at + 1])
+    }
+    s
+}
+
+pub fn write_metrics(mut w: std.json.Writer, m: Metrics) {
+    w.begin_object()
+    for row in m.rows() {
+        if is_count(row.0) && row.1.is_finite() { w.field_i64(row.0, row.1.to_i64()) } else { w.field_f64(row.0, row.1) }
+    }
+    w.end_object()
+}
+
+pub fn write_params(mut w: std.json.Writer, params: Map<str, f64>) {
+    w.begin_object()
+    params.for_each { k, v => w.field_f64(k, v) }
+    w.end_object()
+}
+
+pub fn write_engine(mut w: std.json.Writer) {
+    w.key("engine")
+    w.begin_object()
+    w.field_str("name", "bt")
+    w.field_str("version", VERSION)
+    w.end_object()
+}
+
+priv fn write_daily(mut w: std.json.Writer, daily: Vec<DayPoint>) {
+    w.key("daily_equity")
+    w.begin_array()
+    for d in daily {
+        w.begin_array()
+        w.str(show_day(d.day))
+        w.f64(d.equity)
+        w.end_array()
+    }
+    w.end_array()
+}
+
+priv fn write_trades(mut w: std.json.Writer, r: TickerRun) {
+    w.key("trades")
+    w.begin_array()
+    for i in 0..r.result.trades.len() {
+        let t = r.result.trades[i]
+        let at = r.times[i]
+        w.begin_object()
+        w.field_str("side", if t.long { "long" } else { "short" })
+        w.field_str("entry_time", show_time(at.entry_day, at.entry_minute))
+        w.field_f64("entry_price", t.entry_price)
+        w.field_str("exit_time", show_time(at.exit_day, at.exit_minute))
+        w.field_f64("exit_price", t.exit_price)
+        w.field_f64("shares", t.shares)
+        w.field_f64("fees", t.fees)
+        w.field_f64("pnl", t.pnl)
+        w.field_f64("return_percent", t.pnl / (t.entry_price * t.shares) * 100.0)
+        w.field_u64("bars", t.bars())
+        w.field_str("exit_reason", t.reason.text())
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// The whole result of `bt run`. `summary` leaves out trades and daily equity.
+pub fn run_json(raw: str, timeframe: str, params: Map<str, f64>, runs: Vec<TickerRun>, combined: Option<(SimResult, Metrics)>, summary: bool) -> str
+    fails { std.json.Bad }
+{
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_engine(mut w)
+    w.field_raw("strategy", raw)?
+    w.field_str("timeframe", timeframe)
+    w.key("params")
+    write_params(mut w, params)
+    w.key("results")
+    w.begin_array()
+    for r in runs {
+        w.begin_object()
+        w.field_str("ticker", r.ticker)
+        w.key("data")
+        w.begin_object()
+        w.field_str("hash", show_hash(r.hash))
+        w.field_u64("bars", r.result.bars)
+        let n = r.result.daily.len()
+        if n > 0 {
+            w.field_str("first_day", show_day(r.result.daily[0].day))
+            w.field_str("last_day", show_day(r.result.daily[n - 1].day))
+        }
+        w.end_object()
+        w.key("warnings")
+        w.begin_array()
+        for x in r.warnings { w.str(x) }
+        w.end_array()
+        w.key("metrics")
+        write_metrics(mut w, r.metrics)
+        if !summary {
+            write_trades(mut w, r)
+            write_daily(mut w, r.result.daily)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if combined is .Some(c) {
+        w.key("combined")
+        w.begin_object()
+        w.key("metrics")
+        write_metrics(mut w, c.1)
+        if !summary { write_daily(mut w, c.0.daily) }
+        w.end_object()
+    }
+    w.end_object()
+    w.newline()
+    std.json.Writer.finish(move w)
+}
+
+/// A number for people: grouped thousands, two decimals, "-" when unknown.
+pub fn show_value(x: f64, decimals: u64) -> str {
+    if !x.is_finite() { return "-" }
+    let plain = std.text.fmt_f64_fixed(x.abs(), decimals)
+    let dot = plain.find(".") catch { NotFound { .. } => plain.len() }
+    let s = ""
+    // A tiny negative that rounds to zero shows as zero.
+    let zero = std.num.parse_f64(plain) catch { _ => 1.0 }
+    if x < 0.0 && zero != 0.0 { s.push("-") }
+    for i in 0..dot {
+        if i > 0 && (dot - i) % 3 == 0 { s.push(",") }
+        s.push(plain[i..i + 1])
+    }
+    s.push(plain[dot..])
+    s
+}
+
+priv fn pad(s: str, width: u64, right: bool) -> str {
+    let gap = ""
+    for _ in s.len()..width { gap.push(" ") }
+    if right { "$gap$s" } else { "$s$gap" }
+}
+
+/// Lay out rows in columns. The first `left` columns are left-aligned.
+pub fn table(rows: Vec<Vec<str>>, left: u64) -> str {
+    let widths: Vec<u64> = []
+    for r in rows {
+        for i in 0..r.len() {
+            if i >= widths.len() { widths.push(0) }
+            if r[i].len() > widths[i] { widths[i] = r[i].len() }
+        }
+    }
+    let out = ""
+    for r in rows {
+        let line = ""
+        for i in 0..r.len() {
+            if i > 0 { line.push("  ") }
+            line.push(pad(r[i], widths[i], i >= left))
+        }
+        out.push(line.trim_end())
+        out.push("\n")
+    }
+    out
+}
+
+priv fn metric_row(name: str, m: Metrics) -> Vec<str> {
+    [
+        name.clone(), show_value(m.net_profit, 2), show_value(m.total_return_percent, 2), show_value(m.buy_hold_return_percent, 2),
+        show_value(m.max_drawdown_percent, 2), show_value(m.sharpe, 2), show_value(m.trades, 0),
+        show_value(m.win_rate_percent, 1), show_value(m.profit_factor, 2),
+    ]
+}
+
+priv fn title_of(name: str) -> str {
+    let s = name.replace("_percent", " %").replace("_", " ")
+    let out = std.text.ascii_upper_str(s[0..1].clone()).clone()
+    out.push(s[1..])
+    out.replace("Cagr", "CAGR")
+}
+
+/// The values of "params" in words, such as "fast 9, slow 21".
+priv fn show_params(params: Map<str, f64>) -> str {
+    let parts: Vec<str> = []
+    for k in params.keys_view() { parts.push("$k ${show_number(params.lookup(k) ?? 0.0)}") }
+    std.text.join(parts, ", ")
+}
+
+pub fn run_text(st: Strategy, params: Map<str, f64>, sweep_command: str, runs: Vec<TickerRun>, combined: Option<(SimResult, Metrics)>) -> str {
+    let out = "${st.name}  (${st.tf_text})\n"
+    if params.len() > 0 { out.push("One backtest ${if runs.len() > 1 { "per ticker " } else { "" }}with ${show_params(params)}.\n") }
+    if !sweep_command.is_empty() {
+        out.push("To try every combination in the file's \"sweep\" section and rank the best, run:\n  $sweep_command\n")
+    }
+    out.push("\n")
+    if runs.len() == 1 {
+        let r = runs[0]
+        let n = r.result.daily.len()
+        if n > 0 { out.push("${r.ticker}, ${show_day(r.result.daily[0].day)} to ${show_day(r.result.daily[n - 1].day)}\n\n") }
+        let rows: Vec<Vec<str>> = []
+        for x in r.metrics.rows() {
+            rows.push([title_of(x.0), show_value(x.1, if is_count(x.0) { 0 } else { 2 })])
+        }
+        out.push(table(rows, 1))
+        let total = r.result.trades.len()
+        if total > 0 {
+            out.push(if total > 5 { "\nLast 5 trades\n" } else { "\nTrades\n" })
+            let lines: Vec<Vec<str>> = [["Side", "Entry", "Exit", "Reason", "Entry price", "Exit price", "Shares", "P&L"]]
+            for i in (if total > 5 { total - 5 } else { 0 })..total {
+                let t = r.result.trades[i]
+                let at = r.times[i]
+                lines.push([
+                    if t.long { "long" } else { "short" },
+                    show_time(at.entry_day, at.entry_minute),
+                    show_time(at.exit_day, at.exit_minute),
+                    t.reason.text(),
+                    show_value(t.entry_price, 2),
+                    show_value(t.exit_price, 2),
+                    if t.shares == t.shares.floor() { show_value(t.shares, 0) } else { show_value(t.shares, 4) },
+                    show_value(t.pnl, 2),
+                ])
+            }
+            out.push(table(lines, 4))
+        }
+    } else {
+        let rows: Vec<Vec<str>> = [["Ticker", "Net profit", "Return %", "Hold %", "Max DD %", "Sharpe", "Trades", "Win %", "Profit factor"]]
+        for r in runs { rows.push(metric_row(r.ticker, r.metrics)) }
+        if combined is .Some(c) { rows.push(metric_row("ALL", c.1)) }
+        out.push(table(rows, 1))
+        out.push("\nALL adds up the separate accounts. Tickers do not share cash.\n")
+    }
+    for r in runs { for x in r.warnings { out.push("\nWarning: ${r.ticker}: $x") } }
+    if !out.ends_with("\n") { out.push("\n") }
+    out
+}

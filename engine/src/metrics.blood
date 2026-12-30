@@ -1,0 +1,226 @@
+/// Performance figures. docs/metrics.md gives the formula for each one.
+namespace bt
+
+/// A figure that can't be worked out, such as Sharpe with no trades, is NaN here and null in JSON.
+@derive(Copy)
+pub struct Metrics {
+    pub start_equity: f64
+    pub end_equity: f64
+    pub net_profit: f64
+    pub total_return_percent: f64
+    pub cagr_percent: f64
+    pub buy_hold_return_percent: f64
+    pub max_drawdown_percent: f64
+    pub max_drawdown_days: f64
+    pub volatility_percent: f64
+    pub time_in_market_percent: f64
+    pub sharpe: f64
+    pub sortino: f64
+    pub calmar: f64
+    pub trades: f64
+    pub win_rate_percent: f64
+    pub win_loss_ratio: f64
+    pub profit_factor: f64
+    pub expectancy: f64
+    pub average_win: f64
+    pub average_loss: f64
+    pub best_trade: f64
+    pub worst_trade: f64
+    pub longest_losing_streak: f64
+    pub average_bars_held: f64
+    pub total_fees: f64
+    pub skipped_entries: f64
+}
+
+/// Every figure with its name, in the order they are shown.
+pub fn Metrics.rows(m: Metrics) -> Vec<(str, f64)> {
+    [
+        ("start_equity", m.start_equity), ("end_equity", m.end_equity), ("net_profit", m.net_profit),
+        ("total_return_percent", m.total_return_percent), ("cagr_percent", m.cagr_percent),
+        ("buy_hold_return_percent", m.buy_hold_return_percent), ("max_drawdown_percent", m.max_drawdown_percent),
+        ("max_drawdown_days", m.max_drawdown_days), ("volatility_percent", m.volatility_percent),
+        ("time_in_market_percent", m.time_in_market_percent), ("sharpe", m.sharpe), ("sortino", m.sortino),
+        ("calmar", m.calmar), ("trades", m.trades), ("win_rate_percent", m.win_rate_percent),
+        ("win_loss_ratio", m.win_loss_ratio), ("profit_factor", m.profit_factor), ("expectancy", m.expectancy),
+        ("average_win", m.average_win), ("average_loss", m.average_loss), ("best_trade", m.best_trade),
+        ("worst_trade", m.worst_trade), ("longest_losing_streak", m.longest_losing_streak),
+        ("average_bars_held", m.average_bars_held), ("total_fees", m.total_fees), ("skipped_entries", m.skipped_entries),
+    ]
+}
+
+pub fn Metrics.get(m: Metrics, name: str) -> f64 {
+    for row in m.rows() { if row.0 == name { return row.1 } }
+    std.f64.NAN
+}
+
+/// True for figures that are whole counts, shown without decimals.
+pub fn is_count(name: str) -> bool {
+    match name {
+        "trades" | "longest_losing_streak" | "skipped_entries" | "max_drawdown_days" => true,
+        _ => false,
+    }
+}
+
+priv fn ratio(a: f64, b: f64) -> f64 { if b != 0.0 { a / b } else { std.f64.NAN } }
+
+/// Days from 1970-01-01 to a yyyymmdd date.
+pub fn day_number(day: i64) -> i64 {
+    let y = day / 10000
+    let mo = day / 100 % 100
+    let d = day % 100
+    let a = (14 - mo) / 12
+    let yy = y + 4800 - a
+    let mm = mo + 12 * a - 3
+    d + (153 * mm + 2) / 5 + 365 * yy + yy / 4 - yy / 100 + yy / 400 - 32045 - 2440588
+}
+
+/// Work out every figure from one result. `year_days` is the number of trading days in a year.
+pub fn measure(r: SimResult, year_days: f64) -> Metrics {
+    let nan = std.f64.NAN
+    let start = r.start_equity
+    // Daily returns; the first day is measured from the starting capital.
+    let n = r.daily.len()
+    let sum: f64 = 0.0
+    let down: f64 = 0.0
+    let prev = start
+    let rets = Vec.with_capacity<f64>(n)
+    for d in r.daily {
+        let x = if prev > 0.0 { d.equity / prev - 1.0 } else { 0.0 }
+        rets.push(x)
+        sum += x
+        if x < 0.0 { down += x * x }
+        prev = d.equity
+    }
+    let count = n.to_f64()
+    let mean = ratio(sum, count)
+    let sq: f64 = 0.0
+    for x in rets { sq += (x - mean) * (x - mean) }
+    let std_dev = if n > 1 { (sq / (count - 1.0)).sqrt() } else { nan }
+    let down_dev = if n > 0 { (down / count).sqrt() } else { nan }
+    let year = year_days.sqrt()
+
+    let years = (r.last_ts - r.first_ts).to_f64() / 86400000.0 / 365.25
+    let growth = r.end_equity / start
+    let cagr = if years <= 0.0 { nan } else if growth <= 0.0 { -100.0 } else { (std.f64.pow(growth, 1.0 / years) - 1.0) * 100.0 }
+
+    let peak = start
+    let peak_day: i64 = if n > 0 { day_number(r.daily[0].day) } else { 0 }
+    let longest: i64 = 0
+    for d in r.daily {
+        let at = day_number(d.day)
+        if d.equity >= peak {
+            peak = d.equity
+            peak_day = at
+        } else if at - peak_day > longest {
+            longest = at - peak_day
+        }
+    }
+
+    let wins: f64 = 0.0
+    let losses: f64 = 0.0
+    let win_count: f64 = 0.0
+    let loss_count: f64 = 0.0
+    let best = nan
+    let worst = nan
+    let streak: f64 = 0.0
+    let worst_streak: f64 = 0.0
+    let fees: f64 = 0.0
+    let held: f64 = 0.0
+    let net: f64 = 0.0
+    for t in r.trades {
+        net += t.pnl
+        fees += t.fees
+        held += t.bars().to_f64()
+        if best.is_nan() || t.pnl > best { best = t.pnl }
+        if worst.is_nan() || t.pnl < worst { worst = t.pnl }
+        if t.pnl > 0.0 {
+            wins += t.pnl
+            win_count += 1.0
+            streak = 0.0
+        } else if t.pnl < 0.0 {
+            losses -= t.pnl
+            loss_count += 1.0
+            streak += 1.0
+            if streak > worst_streak { worst_streak = streak }
+        }
+    }
+    let trades = r.trades.len().to_f64()
+    let average_win = ratio(wins, win_count)
+    let average_loss = ratio(losses, loss_count)
+    let max_dd = r.max_drawdown * 100.0
+    Metrics {
+        start_equity: start,
+        end_equity: r.end_equity,
+        net_profit: r.end_equity - start,
+        total_return_percent: (growth - 1.0) * 100.0,
+        cagr_percent: cagr,
+        buy_hold_return_percent: (ratio(r.last_close, r.first_open) - 1.0) * 100.0,
+        max_drawdown_percent: max_dd,
+        max_drawdown_days: longest.to_f64(),
+        volatility_percent: std_dev * year * 100.0,
+        time_in_market_percent: ratio(r.bars_held.to_f64(), r.bars.to_f64()) * 100.0,
+        sharpe: ratio(mean, std_dev) * year,
+        sortino: ratio(mean, down_dev) * year,
+        calmar: ratio(cagr, max_dd),
+        trades,
+        win_rate_percent: ratio(win_count, trades) * 100.0,
+        win_loss_ratio: ratio(average_win, average_loss),
+        profit_factor: ratio(wins, losses),
+        expectancy: ratio(net, trades),
+        average_win,
+        average_loss,
+        best_trade: best,
+        worst_trade: worst,
+        longest_losing_streak: worst_streak,
+        average_bars_held: ratio(held, trades),
+        total_fees: fees,
+        skipped_entries: r.skipped.to_f64(),
+    }
+}
+
+/// Add up separate tickers as if each had its own account. Days are matched by date, and a ticker
+/// that hasn't started yet, or has ended, counts at its current equity.
+pub fn combine(rs: Vec<SimResult>) -> SimResult {
+    let days: Vec<i64> = []
+    for r in rs { for d in r.daily { days.push(d.day) } }
+    days.sort()
+    let daily: Vec<DayPoint> = []
+    let at: Vec<u64> = Vec.filled(rs.len(), 0)
+    let capital: f64 = 0.0
+    for r in rs { capital += r.start_equity }
+    let last: i64 = 0
+    let peak = capital
+    let max_dd: f64 = 0.0
+    for day in days {
+        if day == last { continue }
+        last = day
+        let total: f64 = 0.0
+        for k in 0..rs.len() {
+            while at[k] < rs[k].daily.len() && rs[k].daily[at[k]].day <= day { at[k] = at[k] + 1 }
+            total += if at[k] == 0 { rs[k].start_equity } else { rs[k].daily[at[k] - 1].equity }
+        }
+        daily.push(DayPoint { day, equity: total })
+        if total > peak { peak = total }
+        if 1.0 - total / peak > max_dd { max_dd = 1.0 - total / peak }
+    }
+    let out = SimResult {
+        trades: [], daily, start_equity: capital, end_equity: 0.0, max_drawdown: max_dd, bars: 0, bars_held: 0,
+        skipped: 0, first_ts: 0, last_ts: 0, first_open: 1.0, last_close: 0.0,
+    }
+    let shares: f64 = 0.0
+    for r in rs {
+        out.end_equity = out.end_equity + r.end_equity
+        out.bars += r.bars
+        out.bars_held += r.bars_held
+        out.skipped += r.skipped
+        for t in r.trades { out.trades.push(t) }
+        if r.bars == 0 { continue }
+        if out.first_ts == 0 || r.first_ts < out.first_ts { out.first_ts = r.first_ts }
+        if r.last_ts > out.last_ts { out.last_ts = r.last_ts }
+        // Buy and hold with the same money in every ticker.
+        out.last_close = out.last_close + r.last_close / r.first_open
+        shares += 1.0
+    }
+    out.last_close = if shares > 0.0 { out.last_close / shares } else { std.f64.NAN }
+    out
+}

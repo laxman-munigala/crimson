@@ -1,0 +1,343 @@
+/// Tests of the engine's rules on small, hand-made bars. Comparisons with other libraries are in
+/// validation/.
+namespace bt
+
+struct Bar { o: f64, h: f64, l: f64, c: f64 }
+
+/// Daily bars on successive days of January 2026.
+fn days(rows: Vec<Bar>) -> Bars {
+    let b = Bars.empty(rows.len())
+    for i in 0..rows.len() {
+        let k = i.to_i64()
+        b.ts.push(k * 86400000 + 34200000)
+        b.close_ts.push(k * 86400000 + 57600000)
+        b.open.push(rows[i].o)
+        b.high.push(rows[i].h)
+        b.low.push(rows[i].l)
+        b.close.push(rows[i].c)
+        b.volume.push(100.0)
+        b.day.push(20260101 + k)
+        b.minute.push(570)
+        b.session_open.push(570)
+        b.session_close.push(960)
+    }
+    b
+}
+
+/// One-minute bars from `start` on one day, with the close rising by 1 each bar.
+fn minutes(day: i64, start: i64, n: u64) -> Bars {
+    let b = Bars.empty(n)
+    for i in 0..n {
+        let k = i.to_i64()
+        let x = i.to_f64()
+        let t = (day_number(day) * 1440 + start + k) * 60000
+        b.ts.push(t)
+        b.close_ts.push(t + 60000)
+        b.open.push(100.0 + x)
+        b.high.push(101.5 + x)
+        b.low.push(99.5 + x)
+        b.close.push(101.0 + x)
+        b.volume.push(10.0)
+        b.day.push(day)
+        b.minute.push(start + k)
+        b.session_open.push(570)
+        b.session_close.push(960)
+    }
+    b
+}
+
+fn rules() -> Rules {
+    Rules {
+        capital: 1000.0, sizing: Sizing.Shares(1.0), max_leverage: 10.0, whole_shares: true, slippage: 0.0,
+        fee_fill: 0.0, fee_share: 0.0, fee_percent: 0.0, trailing: false, close_at_session_end: false,
+        max_bars: 0, enter_from: 0, enter_to: 1440,
+    }
+}
+
+fn off() -> LevelCol { LevelCol { kind: .Off, value: 0.0, col: [] } }
+
+fn plan(n: u64) -> Plan {
+    Plan { signals: no_signals(n), long_stop: off(), long_target: off(), short_stop: off(), short_target: off() }
+}
+
+fn go(b: Bars, p: Plan, r: Rules) -> SimResult { simulate(b, p, r, 0, 99999999) }
+
+fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1e-9 }
+
+/// The field a strategy file is refused for, or "" when it is accepted.
+fn refused(text: str) -> str {
+    let root = std.json.Value.parse(text) ?? std.json.Value.Null
+    try {
+        let p = parse_params(root)?
+        let _ = parse_strategy(root, p)?
+        if root.get_view("sweep") is .Some(_) { let _ = make_combos(root, p, parse_sweep(root, p)?)? }
+        ""
+    } catch { BadInput { field, .. } => field }
+}
+
+fn refused_as(raw: [u8]) -> str {
+    try {
+        let _ = decode_bars(raw, "x")?
+        ""
+    } catch { BadInput { field, .. } => field }
+}
+
+fn columns_of(src: Bars, st: Strategy) -> Vec<Vec<f64>> needs { std.tasks.Tasks } {
+    let m = Market {
+        ticker: "A", base: resample(src, 5, Session.Regular), base_tf: 5,
+        frames: [Frame { ticker: "", tf: 60, bars: resample(src, 60, Session.Regular) }],
+    }
+    build_columns(m, st.indicators).cols
+}
+
+fn with_rule(entry: str) -> str {
+    "{\"tickers\":[\"A\"],\"timeframe\":\"1d\",\"indicators\":{\"ma\":{\"type\":\"sma\",\"period\":3}},\"entry\":\"$entry\"}"
+}
+
+test "a signal fills at the next open and never on its own bar" {
+    let b = days([Bar { o: 10.0, h: 11.0, l: 9.0, c: 10.5 }, Bar { o: 12.0, h: 13.0, l: 11.0, c: 12.5 }, Bar { o: 14.0, h: 15.0, l: 13.0, c: 14.5 }])
+    let p = plan(3)
+    p.signals.long_entry[0] = true
+    p.signals.long_exit[1] = true
+    let r = go(b, p, rules())
+    assert r.trades.len() == 1
+    let t = r.trades[0]
+    assert t.entry_bar == 1 && t.entry_price == 12.0
+    assert t.exit_bar == 2 && t.exit_price == 14.0 && t.reason == ExitReason.Signal
+    assert near(r.end_equity, 1002.0)
+}
+
+test "a signal on the last bar does nothing" {
+    let b = days([Bar { o: 10.0, h: 11.0, l: 9.0, c: 10.5 }, Bar { o: 12.0, h: 13.0, l: 11.0, c: 12.5 }])
+    let p = plan(2)
+    p.signals.long_entry[1] = true
+    assert go(b, p, rules()).trades.is_empty()
+}
+
+test "a stop fills at its price, or at the open when price gaps through it" {
+    let p = plan(3)
+    p.signals.long_entry[0] = true
+    p.long_stop = LevelCol { kind: .Percent, value: 0.1, col: [] }
+    let inside = days([Bar { o: 10.0, h: 10.0, l: 10.0, c: 10.0 }, Bar { o: 10.0, h: 10.0, l: 9.5, c: 10.0 }, Bar { o: 9.8, h: 9.9, l: 8.0, c: 8.5 }])
+    assert near(go(inside, p, rules()).trades[0].exit_price, 9.0)
+    let gap = days([Bar { o: 10.0, h: 10.0, l: 10.0, c: 10.0 }, Bar { o: 10.0, h: 10.0, l: 9.5, c: 10.0 }, Bar { o: 8.0, h: 8.5, l: 7.0, c: 8.0 }])
+    assert near(go(gap, p, rules()).trades[0].exit_price, 8.0)
+}
+
+test "the stop wins when one bar reaches both stop and target" {
+    let p = plan(2)
+    p.signals.long_entry[0] = true
+    p.long_stop = LevelCol { kind: .Percent, value: 0.1, col: [] }
+    p.long_target = LevelCol { kind: .Percent, value: 0.1, col: [] }
+    let b = days([Bar { o: 10.0, h: 10.0, l: 10.0, c: 10.0 }, Bar { o: 10.0, h: 12.0, l: 8.0, c: 10.0 }])
+    let t = go(b, p, rules()).trades[0]
+    assert t.reason == ExitReason.Stop && near(t.exit_price, 9.0)
+}
+
+test "a short profits when price falls and its stop sits above" {
+    let p = plan(3)
+    p.signals.short_entry[0] = true
+    p.short_stop = LevelCol { kind: .Percent, value: 0.1, col: [] }
+    p.short_target = LevelCol { kind: .R, value: 2.0, col: [] }
+    let b = days([Bar { o: 10.0, h: 10.0, l: 10.0, c: 10.0 }, Bar { o: 10.0, h: 10.5, l: 9.5, c: 9.6 }, Bar { o: 9.6, h: 9.7, l: 7.9, c: 8.2 }])
+    let t = go(b, p, rules()).trades[0]
+    assert !t.long && t.reason == ExitReason.Target
+    assert near(t.exit_price, 8.0) && near(t.pnl, 2.0)
+}
+
+test "a trailing stop follows the best price from the next bar on" {
+    let r = rules()
+    r.trailing = true
+    let p = plan(4)
+    p.signals.long_entry[0] = true
+    p.long_stop = LevelCol { kind: .Distance, value: 0.0, col: [1.0, 1.0, 1.0, 1.0] }
+    // The second bar makes a high of 13 and then a low of 11.5. Its order is unknown, so 12 only counts later.
+    let b = days([Bar { o: 10.0, h: 10.0, l: 10.0, c: 10.0 }, Bar { o: 10.0, h: 10.0, l: 9.5, c: 10.0 }, Bar { o: 10.0, h: 13.0, l: 9.5, c: 12.5 }, Bar { o: 12.5, h: 12.6, l: 11.0, c: 11.0 }])
+    let t = go(b, p, r).trades[0]
+    assert t.exit_bar == 3 && near(t.exit_price, 12.0)
+}
+
+test "an opposite signal closes and reverses at the same open" {
+    let b = days([Bar { o: 10.0, h: 10.0, l: 10.0, c: 10.0 }, Bar { o: 11.0, h: 11.0, l: 11.0, c: 11.0 }, Bar { o: 12.0, h: 12.0, l: 12.0, c: 12.0 }])
+    let p = plan(3)
+    p.signals.long_entry[0] = true
+    p.signals.short_entry[1] = true
+    let r = go(b, p, rules())
+    assert r.trades.len() == 2
+    assert r.trades[0].exit_bar == 2 && !r.trades[1].long && r.trades[1].entry_bar == 2
+}
+
+test "risk sizing loses the chosen share of equity at the stop" {
+    let r = rules()
+    r.sizing = Sizing.RiskPercent(1.0)
+    r.whole_shares = false
+    let p = plan(2)
+    p.signals.long_entry[0] = true
+    p.long_stop = LevelCol { kind: .Price, value: 0.0, col: [9.0, 9.0] }
+    let b = days([Bar { o: 10.0, h: 10.0, l: 10.0, c: 10.0 }, Bar { o: 10.0, h: 10.0, l: 8.0, c: 8.0 }])
+    let s = go(b, p, r)
+    assert near(s.trades[0].shares, 10.0) && near(s.end_equity, 990.0)
+}
+
+test "costs are charged on both sides and full equity never overspends" {
+    let r = rules()
+    r.sizing = Sizing.PercentEquity(100.0)
+    r.max_leverage = 1.0
+    r.whole_shares = false
+    r.slippage = 0.01
+    r.fee_fill = 1.0
+    r.fee_percent = 0.01
+    let p = plan(3)
+    p.signals.long_entry[0] = true
+    p.signals.long_exit[1] = true
+    let b = days([Bar { o: 10.0, h: 10.0, l: 10.0, c: 10.0 }, Bar { o: 10.0, h: 10.0, l: 10.0, c: 10.0 }, Bar { o: 10.0, h: 10.0, l: 10.0, c: 10.0 }])
+    let t = go(b, p, r).trades[0]
+    assert near(t.entry_price, 10.1) && near(t.exit_price, 9.9)
+    assert near(t.shares * 10.1 * 1.01 + 1.0, 1000.0)
+    assert near(t.fees, 2.0 + 0.01 * t.shares * 20.0)
+}
+
+test "an entry with its stop on the wrong side is skipped and counted" {
+    let p = plan(2)
+    p.signals.long_entry[0] = true
+    p.long_stop = LevelCol { kind: .Price, value: 0.0, col: [11.0, 11.0] }
+    let b = days([Bar { o: 10.0, h: 10.0, l: 10.0, c: 10.0 }, Bar { o: 10.0, h: 10.0, l: 10.0, c: 10.0 }])
+    let r = go(b, p, rules())
+    assert r.trades.is_empty() && r.skipped == 1
+}
+
+test "bars group from the open and stop at the close" {
+    // 09:00 to 11:00, so 30 bars come before the open.
+    let h = resample(minutes(20260105, 540, 120), 60, Session.Regular)
+    assert h.len() == 2
+    assert h.minute[0] == 570 && h.minute[1] == 630
+    assert h.open[0] == 130.0 && h.close[0] == 190.0 && h.high[0] == 190.5 && h.low[0] == 129.5
+    assert h.volume[0] == 600.0
+    // The second hour is unfinished in the data but closes at 11:30 on the clock.
+    assert h.close_ts[1] - h.ts[1] == 3600000
+    // The last bucket of the day is cut at 16:00.
+    let last = resample(minutes(20260105, 930, 30), 60, Session.Regular)
+    assert last.close_ts[0] - last.ts[0] == 1800000
+}
+
+test "an hourly value reaches 5-minute bars only once the hour has closed" {
+    let m = minutes(20260105, 570, 120)
+    let five = resample(m, 5, Session.Regular)
+    let hour = resample(m, 60, Session.Regular)
+    let idx = align(hour.close_ts, five.close_ts)
+    assert idx[10] == -1
+    assert idx[11] == 0 && idx[22] == 0 && idx[23] == 1
+}
+
+test "the previous day never includes today" {
+    assert align_previous_day([20260105, 20260106], [20260105, 20260106, 20260106, 20260107]) == [-1, 0, 0, 1]
+}
+
+test "a week in progress is not closed" {
+    // 1 January 2026 is a Thursday, so 5 to 7 January are Monday to Wednesday.
+    let rows: Vec<Bar> = []
+    for i in 0..7u64 { rows.push(Bar { o: 1.0, h: 2.0 + i.to_f64(), l: 1.0, c: 1.0 }) }
+    let w = resample_weekly(days(rows))
+    assert w.len() == 2 && w.session_open.len() == 2
+    assert w.high[0] == 5.0 && w.close_ts[1] == std.i64.MAX
+}
+
+test "opening range is unknown until its last bar closes" {
+    let r = opening_range(minutes(20260105, 570, 40), 30)
+    assert r.a[28].is_nan() && r.a[29] == 130.5 && r.b[39] == 99.5
+}
+
+test "changing the future never changes past columns or signals" {
+    let text = "{\"tickers\":[\"A\"],\"timeframe\":\"5m\",\"indicators\":{\"hour\":{\"type\":\"ema\",\"period\":2,\"timeframe\":\"1h\"},\"bands\":{\"type\":\"bbands\",\"period\":5},\"k\":{\"type\":\"stochastic\",\"period\":5},\"r\":{\"type\":\"rsi\",\"period\":3},\"v\":{\"type\":\"vwap\"},\"o\":{\"type\":\"opening_range\",\"minutes\":15}},\"entry\":\"close > hour\"}"
+    let root = std.json.Value.parse(text)?
+    let st = parse_strategy(root, Map.new())?
+    let whole = minutes(20260105, 570, 390)
+    let changed = minutes(20260105, 570, 390)
+    let cut: u64 = 200
+    for i in cut..390 {
+        changed.high[i] = changed.high[i] * 3.0
+        changed.close[i] = changed.close[i] * 2.0
+        changed.volume[i] = 999.0
+    }
+    let (a, b) = provide { std.tasks.PoolTasks } { (columns_of(whole, st), columns_of(changed, st)) }
+    let same = true
+    for k in 0..a.len() {
+        for i in 0..cut / 5 { if a[k][i] != b[k][i] && !(a[k][i].is_nan() && b[k][i].is_nan()) { same = false } }
+    }
+    assert same
+    assert a.len() > 12
+}
+
+test "metrics of a hand-worked case" {
+    let b = days([Bar { o: 100.0, h: 100.0, l: 100.0, c: 100.0 }, Bar { o: 100.0, h: 110.0, l: 100.0, c: 110.0 }, Bar { o: 110.0, h: 110.0, l: 99.0, c: 99.0 }])
+    let p = plan(3)
+    p.signals.long_entry[0] = true
+    let r = rules()
+    r.sizing = Sizing.Shares(10.0)
+    let m = measure(go(b, p, r), 252.0)
+    // Equity goes 1000, 1100, 990.
+    assert near(m.total_return_percent, -1.0) && near(m.max_drawdown_percent, 10.0)
+    assert near(m.volatility_percent, 252.0f64.sqrt() * 10.0)
+    assert near(m.sharpe, 0.0) && m.max_drawdown_days == 1.0
+    assert m.trades == 1.0 && near(m.expectancy, -10.0) && m.profit_factor == 0.0
+    assert near(m.buy_hold_return_percent, -1.0)
+}
+
+test "a damaged data file is refused" {
+    // An empty but well-formed file: magic, version 1, 86400 seconds, no bars, no hash.
+    let ok: Vec<u8> = Vec.filled(32, 0)
+    let magic: [u8] = MAGIC
+    for i in 0..8u64 { ok[i] = magic[i] }
+    ok[8] = 1
+    ok[12] = 0x80
+    ok[13] = 0x51
+    ok[14] = 1
+    assert refused_as(ok) == ""
+    assert refused_as(ok[..20]) == "data"
+    // It now claims one bar that isn't there.
+    ok[16] = 1
+    assert refused_as(ok) == "data"
+    ok[16] = 0
+    ok[0] = 0
+    assert refused_as(ok) == "data"
+}
+
+test "mistakes in a strategy name the field" {
+    assert refused(with_rule("close > ma * 1.01")) == ""
+    assert refused(with_rule("close > ma[1] + (high - low) / 2")) == ""
+    assert refused(with_rule("close > nothing")) == "entry"
+    assert refused(with_rule("close >")) == "entry"
+    assert refused(with_rule("close")) == "entry"
+    assert refused(with_rule("(close > ma")) == "entry"
+    assert refused(with_rule("close > 1.2.3")) == "entry"
+    assert refused(with_rule("close > $$x")) == "entry"
+    assert refused("{}") == "tickers"
+    assert refused("{\"tickers\":[\"../x\"],\"timeframe\":\"1d\",\"entry\":\"close > 1\"}") == "tickers[0]"
+    assert refused("{\"tickers\":[\"A\"],\"timeframe\":\"7x\",\"entry\":\"close > 1\"}") == "timeframe"
+    assert refused("{\"tickers\":[\"A\"],\"timeframe\":\"1d\",\"entry\":\"close > 1\",\"stopp\":{}}") == "stopp"
+    assert refused("{\"tickers\":[\"A\"],\"timeframe\":\"1d\",\"entry\":\"close > 1\",\"size\":{\"risk_percent\":1}}") == "size.risk_percent"
+    assert refused("{\"tickers\":[\"A\"],\"timeframe\":\"1d\",\"entry\":\"close > 1\",\"from\":\"2026-02-30\"}") == "from"
+    assert refused("{\"tickers\":[\"A\"],\"timeframe\":\"1d\",\"entry\":\"close > 1\",\"target\":{\"r\":2}}") == "target.r"
+    assert refused("{\"tickers\":[\"A\"],\"timeframe\":\"1d\",\"entry\":\"close > 1\",\"indicators\":{\"a\":{\"type\":\"sma\",\"period\":0}}}") == "indicators.a.period"
+}
+
+test "a sweep makes every combination that passes its conditions" {
+    let text = "{\"tickers\":[\"A\"],\"timeframe\":\"1d\",\"params\":{\"a\":1,\"b\":2},\"entry\":\"close > $$a + $$b\",\"sweep\":{\"params\":{\"a\":{\"from\":1,\"to\":3},\"b\":[2,3]},\"where\":[\"$$a < $$b\"]}}"
+    let root = std.json.Value.parse(text)?
+    let p = parse_params(root)?
+    let (combos, filtered) = make_combos(root, p, parse_sweep(root, p)?)?
+    assert combos.len() == 3 && filtered == 3
+}
+
+test "a crossing needs the bar before to be on the other side" {
+    let cols: Vec<Vec<f64>> = [[1.0, 3.0, 3.0, 1.0, 2.0, 3.0], [2.0, 2.0, 2.0, 2.0, 2.0, 2.0]]
+    let names: Map<str, u64> = Map.new()
+    names.insert("x", 0)
+    names.insert("y", 1)
+    let scope = Scope { names }
+    let c = parse_cond("x crosses_above y", "t", Map.new())?
+    // Touching the line and then rising counts as a cross, once.
+    assert eval_cond(c, scope, cols, 6) == [false, true, false, false, false, true]
+    let lag = parse_cond("x[1] > y", "t", Map.new())?
+    assert eval_cond(lag, scope, cols, 6) == [false, false, true, true, false, false]
+}

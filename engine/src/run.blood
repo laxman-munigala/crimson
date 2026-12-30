@@ -1,0 +1,329 @@
+/// Running strategies: one set of parameters over many tickers, or many sets in a sweep.
+namespace bt
+
+/// The tickers a strategy means. "*" is every ticker with the bars it needs.
+pub fn pick_tickers(dir: str, st: Strategy) -> Vec<str> needs { std.sys.Fs } fails { BadInput } {
+    if st.tickers[0] != "*" { return st.tickers.clone() }
+    require_bars(dir)?
+    let suffix = if st.tf < DAY_MINUTES { ".intraday.bars" } else { ".daily.bars" }
+    let out: Vec<str> = []
+    for e in list_dir(dir)? {
+        if e.ends_with(suffix) { out.push(e[..e.len() - suffix.len()].clone()) }
+    }
+    if out.is_empty() { fail bad("tickers", "no ticker in $dir has ${if st.tf < DAY_MINUTES { "intraday" } else { "daily" }} bars; run `bt data` to list what is there") }
+    out.sort()
+    out
+}
+
+/// Load a ticker, or `.None` when "*" picked an index that never trades.
+pub fn open_market(dir: str, ticker: str, st: Strategy, used: Vec<FrameKey>) -> Option<Market>
+    needs { std.sys.Fs } fails { BadInput }
+{
+    let m = load_market(dir, ticker, st.tf, st.session, used)?
+    if is_tradable(m) { return .Some(m) }
+    if st.tickers[0] == "*" { return .None }
+    fail bad("tickers", "$ticker has no volume, so it can't be traded; an indicator can still read it with \"ticker\": \"$ticker\"")
+}
+
+priv fn trade_times(b: Bars, trades: Vec<Trade>) -> Vec<TradeTime> {
+    let out: Vec<TradeTime> = []
+    for t in trades {
+        let x = t.exit_bar
+        let exit_minute = if t.exit_at_close { b.minute[x] + (b.close_ts[x] - b.ts[x]) / 60000 } else { b.minute[x] }
+        out.push(TradeTime { entry_day: b.day[t.entry_bar], entry_minute: b.minute[t.entry_bar], exit_day: b.day[x], exit_minute })
+    }
+    out
+}
+
+/// Things that usually mean the strategy isn't doing what its author expects.
+priv fn find_warnings(st: Strategy, m: Market, c: Columns, r: SimResult) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.bars == 0 {
+        let n = m.base.len()
+        out.push("no bars between \"from\" and \"to\"; data runs from ${show_day(m.base.day[0])} to ${show_day(m.base.day[n - 1])}")
+        return out
+    }
+    let start = first_bar(m.base.day, st.from)
+    let end = first_bar(m.base.day, st.to + 1)
+    let scope = make_scope(st.indicators, c)
+    for s in st.indicators {
+        let name = if s.outputs.is_empty() { s.name.clone() } else { "${s.name}.${s.outputs[0]}" }
+        let col: [f64] = c.cols[scope.names.lookup(name) ?? 0]
+        let known: u64 = 0
+        for i in start..end { if !col[i].is_nan() { known += 1 } }
+        if known == 0 { out.push("indicator \"${s.name}\" never had enough bars to give a value") }
+    }
+    if r.skipped > 0 {
+        out.push("${r.skipped} entries were skipped because the size came to zero shares, or a stop or target was missing or on the wrong side of the price")
+    }
+    out
+}
+
+/// Run one strategy on one ticker.
+pub fn run_ticker(root: std.json.Value, st: Strategy, params: Map<str, f64>, m: Market) -> TickerRun
+    needs { std.tasks.Tasks } fails { BadInput }
+{
+    let c = build_columns(m, st.indicators)
+    let plan = make_plan(root, st, params, m, c)?
+    let result = simulate(m.base, plan, st.rules, st.from, st.to)
+    let metrics = measure(result, st.year_days)
+    let warnings = find_warnings(st, m, c, result)
+    let times = trade_times(m.base, result.trades)
+    TickerRun { ticker: m.ticker.clone(), hash: m.base.hash, result, metrics, times, warnings }
+}
+
+/// Figures for several tickers added together, each with its own account.
+pub fn combine_runs(runs: Vec<TickerRun>, year_days: f64) -> Option<(SimResult, Metrics)> {
+    if runs.len() < 2 { return .None }
+    let rs: Vec<SimResult> = []
+    for r in runs { rs.push(r.result.clone()) }
+    .Some(measure_combined(rs, year_days))
+}
+
+priv fn measure_combined(rs: Vec<SimResult>, year_days: f64) -> (SimResult, Metrics) {
+    let all = combine(rs)
+    let m = measure(all, year_days)
+    // Trades of different tickers overlap, so a losing streak across them means nothing.
+    m.longest_losing_streak = std.f64.NAN
+    (all, m)
+}
+
+pub struct Combo {
+    pub params: Map<str, f64>
+    pub strategy: Strategy
+}
+
+pub struct SweepRow {
+    pub params: Map<str, f64>
+    pub metrics: Metrics
+    pub held_out: Option<Metrics>
+}
+
+pub struct SweepResult {
+    pub rows: Vec<SweepRow>
+    pub combinations: u64
+    pub filtered: u64
+    pub too_few_trades: u64
+    pub tickers: Vec<str>
+}
+
+/// Every combination that passes the "where" conditions, checked and ready to run.
+pub fn make_combos(root: std.json.Value, base: Map<str, f64>, sw: Sweep) -> (Vec<Combo>, u64) fails { BadInput } {
+    let out: Vec<Combo> = []
+    let filtered: u64 = 0
+    let pick: Vec<u64> = Vec.filled(sw.params.len(), 0)
+    let done = false
+    while !done {
+        let params = base.clone()
+        for k in 0..sw.params.len() { params.insert(sw.params[k].name.clone(), sw.params[k].values[pick[k]]) }
+        let keep = true
+        for i in 0..sw.filters.len() {
+            let c = parse_cond(sw.filters[i], "sweep.where[$i]", params)?
+            if !(const_cond(c) ?? true) { keep = false }
+        }
+        if keep {
+            out.push(Combo { strategy: parse_strategy(root, params)?, params })
+        } else {
+            filtered += 1
+        }
+        // Count up like an odometer, last parameter fastest.
+        let k = pick.len()
+        done = true
+        while k > 0 {
+            k -= 1
+            pick[k] = pick[k] + 1
+            if pick[k] < sw.params[k].values.len() {
+                done = false
+                break
+            }
+            pick[k] = 0
+        }
+    }
+    if out.is_empty() { fail bad("sweep.where", "leaves no combinations to test") }
+    (out, filtered)
+}
+
+priv struct ComboRun {
+    train: Option<SimResult>
+    held_out: Option<SimResult>
+}
+
+priv fn run_combo(root: std.json.Value, c: Combo, m: Market, cols: Columns, sw: Sweep) -> ComboRun {
+    let st = c.strategy
+    let plan = make_plan(root, st, c.params, m, cols) catch { _ => return ComboRun { train: .None, held_out: .None } }
+    let split = sw.test_from > 0
+    let train_to = if split && sw.test_from - 1 < st.to { sw.test_from - 1 } else { st.to }
+    let train = simulate(m.base, plan, st.rules, st.from, train_to)
+    if !split { return ComboRun { train: .Some(train), held_out: .None } }
+    let test_from = if sw.test_from > st.from { sw.test_from } else { st.from }
+    ComboRun { train: .Some(train), held_out: .Some(simulate(m.base, plan, st.rules, test_from, st.to)) }
+}
+
+/// Lower is better only for drawdown.
+priv fn rank_value(m: Metrics, by: str) -> f64 {
+    let v = m.get(by)
+    if v.is_nan() { return std.f64.NEG_INFINITY }
+    if by == "max_drawdown_percent" { -v } else { v }
+}
+
+/// Run every combination on every ticker and rank them. `st` has the tickers and dates to use.
+pub fn run_sweep(dir: str, root: std.json.Value, base: Map<str, f64>, sw: Sweep, st: Strategy) -> SweepResult
+    needs { std.sys.Fs, std.tasks.Tasks } fails { BadInput }
+{
+    let (combos, filtered) = make_combos(root, base, sw)?
+    for i in 0..combos.len() {
+        combos[i].strategy.tickers = st.tickers.clone()
+        combos[i].strategy.from = st.from
+        combos[i].strategy.to = st.to
+    }
+    let specs: Vec<IndSpec> = []
+    for c in combos { for s in c.strategy.indicators { specs.push(s.clone()) } }
+    let used = frames_used(specs)
+    let first = combos[0]
+    let train: Vec<Vec<SimResult>> = []
+    let held_out: Vec<Vec<SimResult>> = []
+    for _ in 0..combos.len() {
+        train.push([])
+        held_out.push([])
+    }
+    let traded: Vec<str> = []
+    for t in pick_tickers(dir, st)? {
+        let .Some(m) = open_market(dir, t, first.strategy, used)? else { continue }
+        traded.push(t.clone())
+        let cols = build_columns(m, specs)
+        // One run outside the pool, so a mistake in a custom strategy is reported.
+        let _ = make_plan(root, first.strategy, first.params, m, cols)?
+        let runs = std.tasks.par_map_dynamic(combos, 1) { c => run_combo(root, c, m, cols, sw) }
+        let i: u64 = 0
+        for r in move runs {
+            match move r.train {
+                .Some(x) => train[i].push(move x),
+                .None => fail bad("sweep.params", "a combination is not valid for the custom strategy; narrow it with \"where\""),
+            }
+            if move r.held_out is .Some(x) { held_out[i].push(move x) }
+            i += 1
+        }
+    }
+    if traded.is_empty() { fail bad("tickers", "none of the tickers can be traded") }
+    let rows: Vec<SweepRow> = []
+    let too_few: u64 = 0
+    for i in 0..combos.len() {
+        let days = combos[i].strategy.year_days
+        let m = measure_group(train[i], days)
+        if m.trades < sw.min_trades.to_f64() {
+            too_few += 1
+            continue
+        }
+        let t: Option<Metrics> = if sw.test_from > 0 { .Some(measure_group(held_out[i], days)) } else { .None }
+        rows.push(SweepRow { params: combos[i].params.clone(), metrics: m, held_out: t })
+    }
+    let by = sw.rank_by.clone()
+    rows.sort_by { a, b =>
+        let x = rank_value(a.metrics, by)
+        let y = rank_value(b.metrics, by)
+        if x > y { Ordering.Less } else if x < y { Ordering.Greater } else { Ordering.Equal }
+    }
+    rows.truncate(sw.top)
+    SweepResult { rows, combinations: combos.len() + filtered, filtered, too_few_trades: too_few, tickers: traded }
+}
+
+priv fn measure_group(rs: Vec<SimResult>, year_days: f64) -> Metrics {
+    if rs.len() == 1 { measure(rs[0], year_days) } else { measure_combined(rs, year_days).1 }
+}
+
+pub fn sweep_json(raw: str, st: Strategy, sw: Sweep, r: SweepResult) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_engine(mut w)
+    w.field_raw("strategy", raw)?
+    w.field_str("timeframe", st.tf_text)
+    w.key("tickers")
+    w.begin_array()
+    for t in r.tickers { w.str(t) }
+    w.end_array()
+    if st.from > 0 { w.field_str("from", show_day(st.from)) }
+    if st.to < 99999999 { w.field_str("to", show_day(st.to)) }
+    w.field_str("rank_by", sw.rank_by)
+    w.field_u64("combinations", r.combinations)
+    w.field_u64("filtered_out", r.filtered)
+    w.field_u64("too_few_trades", r.too_few_trades)
+    w.key("rows")
+    w.begin_array()
+    for row in r.rows {
+        w.begin_object()
+        w.key("params")
+        write_params(mut w, row.params)
+        w.key("metrics")
+        write_metrics(mut w, row.metrics)
+        if row.held_out is .Some(t) {
+            w.key("test_metrics")
+            write_metrics(mut w, t)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    std.json.Writer.finish(move w)
+}
+
+pub fn sweep_text(st: Strategy, sw: Sweep, r: SweepResult) -> str {
+    let out = "${st.name}  (${st.tf_text}, ${std.text.join(r.tickers, " ")})\n"
+    out.push("${r.combinations} combinations, ${r.filtered} removed by \"where\", ${r.too_few_trades} with too few trades. Best ${sw.rank_by} first.\n\n")
+    let split = sw.test_from > 0
+    let head: Vec<str> = []
+    for p in sw.params { head.push(p.name.clone()) }
+    for x in ["Return %", "Sharpe", "Max DD %", "Trades", "Profit factor"] { head.push(x.clone()) }
+    if split { for x in ["Test return %", "Test Sharpe", "Test trades"] { head.push(x.clone()) } }
+    let rows: Vec<Vec<str>> = [head]
+    for row in r.rows {
+        let line: Vec<str> = []
+        for p in sw.params { line.push(show_number(row.params.lookup(p.name) ?? 0.0)) }
+        let m = row.metrics
+        line.push(show_value(m.total_return_percent, 2))
+        line.push(show_value(m.sharpe, 2))
+        line.push(show_value(m.max_drawdown_percent, 2))
+        line.push(show_value(m.trades, 0))
+        line.push(show_value(m.profit_factor, 2))
+        if row.held_out is .Some(t) {
+            line.push(show_value(t.total_return_percent, 2))
+            line.push(show_value(t.sharpe, 2))
+            line.push(show_value(t.trades, 0))
+        }
+        rows.push(line)
+    }
+    out.push(table(rows, 0))
+    if split { out.push("\nRanked on days before ${show_day(sw.test_from)}. Test columns cover that day onward.\n") }
+    out
+}
+
+/// The bars, indicator values and signals a strategy sees, as CSV.
+pub fn columns_csv(root: std.json.Value, st: Strategy, params: Map<str, f64>, m: Market) -> str
+    needs { std.tasks.Tasks } fails { BadInput }
+{
+    let c = build_columns(m, st.indicators)
+    let plan = make_plan(root, st, params, m, c)?
+    let scope = make_scope(st.indicators, c)
+    let names: Vec<str> = []
+    for n in known_names(st.indicators) { if n != "minute" && n != "weekday" { names.push(n.clone()) } }
+    let at: Vec<u64> = []
+    for n in names { at.push(scope.names.lookup(n) ?? 0) }
+    let out = "time,open_ms,close_ms,${std.text.join(names, ",")},long_entry,long_exit,short_entry,short_exit\n"
+    let b = m.base
+    for i in first_bar(b.day, st.from)..first_bar(b.day, st.to + 1) {
+        out.push(show_time(b.day[i], b.minute[i]))
+        out.push(",")
+        out.push_i64(b.ts[i])
+        out.push(",")
+        out.push_i64(b.close_ts[i])
+        for k in at {
+            out.push(",")
+            let x = c.cols[k][i]
+            if !x.is_nan() { std.text.push_f64_shortest(mut out, x) }
+        }
+        let s = plan.signals
+        for on in [s.long_entry[i], s.long_exit[i], s.short_entry[i], s.short_exit[i]] { out.push(if on { ",1" } else { ",0" }) }
+        out.push("\n")
+    }
+    out
+}

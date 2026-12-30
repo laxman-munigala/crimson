@@ -1,0 +1,38 @@
+{
+  "$schema": "../docs/strategy.schema.json",
+  "name": "RSI pullback in volatile stocks",
+  "description": "Buy a short-term dip in a long-term uptrend when the average daily range is at least 2%.",
+  "tickers": [
+    "*"
+  ],
+  "timeframe": "1d",
+  "params": {
+    "min_adr": 2
+  },
+  "indicators": {
+    "rsi": {
+      "type": "rsi",
+      "period": 2
+    },
+    "trend": {
+      "type": "sma",
+      "period": 200
+    },
+    "adr_pct": {
+      "type": "adr_percent",
+      "period": 20
+    }
+  },
+  "entry": {
+    "all": [
+      "rsi < 10",
+      "close > trend",
+      "adr_pct >= $min_adr"
+    ]
+  },
+  "exit": "rsi > 70",
+  "stop": {
+    "percent": 8
+  },
+  "max_bars": 10
+}

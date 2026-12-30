@@ -1,0 +1,306 @@
+/// Bar storage: reading `.bars` files, building higher timeframes and lining them up.
+namespace bt
+
+pub const MAGIC: str = "BTBARS01"
+pub const IMPORT_HINT: str = "import yours with scripts/import.sh, or use the sample with --data testdata"
+pub const FORMAT_VERSION: u32 = 1
+pub const HEADER_BYTES: u64 = 32
+pub const BAR_BYTES: u64 = 64
+
+/// Hours of the "extended" session, in market time. These suit US stocks.
+pub const EXTENDED_OPEN: i64 = 240
+pub const EXTENDED_CLOSE: i64 = 1200
+pub const DAY_MINUTES: i64 = 1440
+pub const WEEK_MINUTES: i64 = 10080
+
+/// Something the person or agent can fix: which input is wrong, and why.
+pub struct BadInput {
+    pub field: str
+    pub message: str
+}
+
+pub fn bad(field: str, message: str) -> BadInput {
+    BadInput { field: field.clone(), message: message.clone() }
+}
+
+@derive(Copy, Eq)
+pub enum Session {
+    Regular
+    Extended
+    All
+}
+
+/// Bars of one ticker in one timeframe, oldest first, one column per field.
+/// `ts` is when a bar opened and `close_ts` when it was complete, both UTC milliseconds.
+/// `day` is yyyymmdd and `minute` the opening minute of the day, both in market time.
+/// `session_open` and `session_close` are the minutes that day's regular session opened and closed.
+pub struct Bars {
+    pub ts: Vec<i64>
+    pub close_ts: Vec<i64>
+    pub open: Vec<f64>
+    pub high: Vec<f64>
+    pub low: Vec<f64>
+    pub close: Vec<f64>
+    pub volume: Vec<f64>
+    pub day: Vec<i64>
+    pub minute: Vec<i64>
+    pub session_open: Vec<i64>
+    pub session_close: Vec<i64>
+    pub hash: u64
+    /// Minutes covered by one source bar.
+    pub step: i64
+}
+
+pub fn Bars.empty(n: u64) -> Bars {
+    Bars {
+        ts: Vec.with_capacity<i64>(n),
+        close_ts: Vec.with_capacity<i64>(n),
+        open: Vec.with_capacity<f64>(n),
+        high: Vec.with_capacity<f64>(n),
+        low: Vec.with_capacity<f64>(n),
+        close: Vec.with_capacity<f64>(n),
+        volume: Vec.with_capacity<f64>(n),
+        day: Vec.with_capacity<i64>(n),
+        minute: Vec.with_capacity<i64>(n),
+        session_open: Vec.with_capacity<i64>(n),
+        session_close: Vec.with_capacity<i64>(n),
+        hash: 0,
+        step: 1,
+    }
+}
+
+pub fn Bars.len(b: Bars) -> u64 { b.ts.len() }
+
+priv fn read_f64s(raw: [u8], at: u64, n: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(std.f64.from_bits(std.bytes.load_u64_le(raw, at + i * 8))) }
+    out
+}
+
+priv fn read_i64s(raw: [u8], at: u64, n: u64) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(n)
+    for i in 0..n { out.push(std.bytes.load_i64_le(raw, at + i * 8)) }
+    out
+}
+
+priv fn read_i32s(raw: [u8], at: u64, n: u64) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(n)
+    for i in 0..n { out.push(std.bytes.load_i32_le(raw, at + i * 4).to_i64()) }
+    out
+}
+
+/// Decode a `.bars` file. Refuses a wrong header, a truncated file and bars out of time order.
+pub fn decode_bars(raw: [u8], name: str) -> Bars fails { BadInput } {
+    let size = raw.len()
+    if size < HEADER_BYTES { fail bad("data", "$name is too short to be a bars file") }
+    let magic: [u8] = MAGIC
+    for i in 0..8u64 {
+        if raw[i] != magic[i] { fail bad("data", "$name is not a bars file") }
+    }
+    if std.bytes.load_u32_le(raw, 8) != FORMAT_VERSION {
+        fail bad("data", "$name has an unsupported format version; run the import again")
+    }
+    let tf_sec = std.bytes.load_u32_le(raw, 12)
+    let daily = tf_sec == 86400
+    let step = tf_sec.to_i64() / 60
+    if !daily && (tf_sec % 60 != 0 || step < 1 || step > 390) { fail bad("data", "$name has an unsupported timeframe") }
+    let n = std.bytes.load_u64_le(raw, 16)
+    if n > size || size != HEADER_BYTES + n * BAR_BYTES {
+        fail bad("data", "$name is truncated or damaged; run the import again")
+    }
+    let col = n * 8
+    let base = HEADER_BYTES
+    let ts = read_i64s(raw, base, n)
+    let day = read_i32s(raw, base + col * 6, n)
+    let minute = read_i32s(raw, base + col * 6 + n * 4, n)
+    let session_open = read_i32s(raw, base + col * 6 + n * 8, n)
+    let session_close = read_i32s(raw, base + col * 6 + n * 12, n)
+    for i in 1..n {
+        if ts[i] <= ts[i - 1] { fail bad("data", "$name has bars out of time order") }
+    }
+    let close_ts = Vec.with_capacity<i64>(n)
+    for i in 0..n {
+        let minutes: i64 = if daily { session_close[i] - minute[i] } else { step }
+        close_ts.push(ts[i] + minutes * 60000)
+    }
+    Bars {
+        ts,
+        close_ts,
+        open: read_f64s(raw, base + col, n),
+        high: read_f64s(raw, base + col * 2, n),
+        low: read_f64s(raw, base + col * 3, n),
+        close: read_f64s(raw, base + col * 4, n),
+        volume: read_f64s(raw, base + col * 5, n),
+        day,
+        minute,
+        session_open,
+        session_close,
+        step,
+        hash: std.bytes.load_u64_le(raw, 24),
+    }
+}
+
+/// Names of the files in a data folder.
+pub fn list_dir(dir: str) -> Vec<str> needs { std.sys.Fs } fails { BadInput } {
+    let found = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail bad("data", "there is no folder \"$dir\"; $IMPORT_HINT")
+    }
+    let out: Vec<str> = []
+    for e in found { out.push(e.name.clone()) }
+    out
+}
+
+/// Fail unless the folder has imported bars.
+pub fn require_bars(dir: str) needs { std.sys.Fs } fails { BadInput } {
+    for name in list_dir(dir)? { if name.ends_with(".bars") { return () } }
+    fail bad("data", "the folder \"$dir\" has no imported prices; $IMPORT_HINT")
+}
+
+/// Read `<dir>/<ticker>.<intraday|daily>.bars`.
+pub fn load_bars(dir: str, ticker: str, kind: str) -> Bars needs { std.sys.Fs } fails { BadInput } {
+    let path = std.path.join(dir, "$ticker.$kind.bars")
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            // Says so when the whole folder is missing or empty, not just this ticker.
+            require_bars(dir)?
+            fail bad("tickers", "no $kind data for $ticker in $dir; run `bt data` to list what is there, or import it with scripts/import.sh")
+        }
+    }
+    decode_bars(raw, path)?
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && a < 0 { q - 1 } else { q }
+}
+
+/// Build `minutes`-long bars from intraday bars, keeping only the chosen session. `minutes` must be
+/// a multiple of the source's own bar length.
+/// Buckets are counted from the regular open, so for US stocks an hour runs 9:30 to 10:30. A bucket never
+/// crosses midnight or, in the regular session, the close.
+pub fn resample(b: Bars, minutes: i64, session: Session) -> Bars requires minutes > 0 {
+    let n = b.len()
+    let out = Bars.empty(n / minutes.to_u64() + 16)
+    out.hash = b.hash
+    let last_day: i64 = 0
+    let last_bucket: i64 = 0
+    for i in 0..n {
+        let m = b.minute[i]
+        let end_of_day: i64 = match session {
+            .Regular => b.session_close[i],
+            .Extended => EXTENDED_CLOSE,
+            .All => DAY_MINUTES,
+        }
+        let start_of_day: i64 = match session {
+            .Regular => b.session_open[i],
+            .Extended => EXTENDED_OPEN,
+            .All => 0,
+        }
+        if m < start_of_day || m >= end_of_day { continue }
+        let anchor = b.session_open[i]
+        let bucket = floor_div(m - anchor, minutes)
+        let k = out.len()
+        if k > 0 && b.day[i] == last_day && bucket == last_bucket {
+            let j = k - 1
+            if b.high[i] > out.high[j] { out.high[j] = b.high[i] }
+            if b.low[i] < out.low[j] { out.low[j] = b.low[i] }
+            out.close[j] = b.close[i]
+            out.volume[j] = out.volume[j] + b.volume[i]
+        } else {
+            let bucket_end = anchor + (bucket + 1) * minutes
+            let end = if bucket_end < end_of_day { bucket_end } else { end_of_day }
+            out.ts.push(b.ts[i])
+            out.close_ts.push(b.ts[i] + (end - m) * 60000)
+            out.open.push(b.open[i])
+            out.high.push(b.high[i])
+            out.low.push(b.low[i])
+            out.close.push(b.close[i])
+            out.volume.push(b.volume[i])
+            out.day.push(b.day[i])
+            out.minute.push(m)
+            out.session_open.push(b.session_open[i])
+            out.session_close.push(b.session_close[i])
+            last_day = b.day[i]
+            last_bucket = bucket
+        }
+    }
+    out
+}
+
+/// Days since a fixed Monday. 1970-01-01 was a Thursday, three days after one.
+priv fn days_from_monday(day: i64) -> i64 { day_number(day) + 3 }
+
+/// Build weekly bars from daily bars. A week is complete when a later week has begun, or when its
+/// last bar is a Friday (a Sunday in markets open around the clock). An unfinished last week never
+/// counts as closed.
+pub fn resample_weekly(b: Bars) -> Bars {
+    let n = b.len()
+    let out = Bars.empty(n / 4 + 8)
+    out.hash = b.hash
+    let last_week: i64 = 0
+    for i in 0..n {
+        let w = floor_div(days_from_monday(b.day[i]), 7)
+        let k = out.len()
+        if k > 0 && w == last_week {
+            let j = k - 1
+            if b.high[i] > out.high[j] { out.high[j] = b.high[i] }
+            if b.low[i] < out.low[j] { out.low[j] = b.low[i] }
+            out.close[j] = b.close[i]
+            out.volume[j] = out.volume[j] + b.volume[i]
+            out.close_ts[j] = b.close_ts[i]
+            out.session_close[j] = b.session_close[i]
+        } else {
+            out.ts.push(b.ts[i])
+            out.close_ts.push(b.close_ts[i])
+            out.open.push(b.open[i])
+            out.high.push(b.high[i])
+            out.low.push(b.low[i])
+            out.close.push(b.close[i])
+            out.volume.push(b.volume[i])
+            out.day.push(b.day[i])
+            out.minute.push(b.minute[i])
+            out.session_open.push(b.session_open[i])
+            out.session_close.push(b.session_close[i])
+            last_week = w
+        }
+    }
+    let k = out.len()
+    if k > 0 {
+        let days = days_from_monday(b.day[n - 1])
+        let last_weekday: i64 = if b.session_close[n - 1] >= DAY_MINUTES { 6 } else { 4 }
+        if days - floor_div(days, 7) * 7 < last_weekday { out.close_ts[k - 1] = std.i64.MAX }
+    }
+    out
+}
+
+/// For each base bar, the newest higher-timeframe bar that had already closed, or -1.
+/// This is the only route from one timeframe to another, so an open bar can't leak.
+pub fn align(higher_close: [i64], base_close: [i64]) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(base_close.len())
+    let j: u64 = 0
+    for i in 0..base_close.len() {
+        while j < higher_close.len() && higher_close[j] <= base_close[i] { j += 1 }
+        out.push(j.to_i64() - 1)
+    }
+    out
+}
+
+/// For each base bar, the newest daily bar from an earlier day, or -1.
+pub fn align_previous_day(daily: [i64], base_day: [i64]) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(base_day.len())
+    let j: u64 = 0
+    for i in 0..base_day.len() {
+        while j < daily.len() && daily[j] < base_day[i] { j += 1 }
+        out.push(j.to_i64() - 1)
+    }
+    out
+}
+
+/// Spread a higher-timeframe column over the base bars. Bars with nothing closed yet get NaN.
+pub fn take_aligned(col: [f64], idx: [i64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(idx.len())
+    for i in 0..idx.len() {
+        out.push(if idx[i] < 0 { std.f64.NAN } else { col[idx[i].to_u64()] })
+    }
+    out
+}

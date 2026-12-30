@@ -1,0 +1,82 @@
+/// A self-contained HTML report. The page holds the result JSON and draws it without any network.
+namespace bt
+
+const REPORT_HEAD: str = r##"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Backtest report</title>
+<style>
+:root{--bg:#fff;--ink:#1a1d21;--quiet:#5b6470;--line:#dde1e6;--accent:#1f66d1;--down:#b3362b;--soft:#f5f7f9}
+@media(prefers-color-scheme:dark){:root{--bg:#14171a;--ink:#e8eaed;--quiet:#9aa3ad;--line:#30363d;--accent:#6ea8fe;--down:#f0857b;--soft:#1c2024}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1040px;margin:0 auto;padding:32px 20px 64px}h1{font-size:26px;margin:0 0 4px}h2{font-size:18px;margin:32px 0 8px}
+p{margin:4px 0;color:var(--quiet)}select,button{font:inherit;color:inherit;background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:0 24px}
+.grid div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line);padding:6px 0}.grid span{color:var(--quiet)}
+b,td{font-variant-numeric:tabular-nums}.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:right;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}th{color:var(--quiet);font-weight:500}
+th.l,td.l{text-align:left}.neg{color:var(--down)}svg{display:block;width:100%;height:auto}svg text{fill:var(--quiet);font-size:12px}
+pre{background:var(--soft);padding:14px;border-radius:6px;overflow-x:auto;font-size:13px}.warn{border-left:3px solid var(--down);padding-left:10px}
+#tip{min-height:1.5em}
+</style></head><body><main>
+<h1 id="name"></h1><p id="about"></p><p id="used"></p><div id="pick"></div><div id="body"></div>
+</main><script type="application/json" id="result">"##
+
+const REPORT_TAIL: str = r##"</script><script>
+"use strict";
+const R=JSON.parse(document.getElementById("result").textContent),S=R.strategy;
+const el=(t,p={},...c)=>{const e=document.createElement(t);for(const k in p)k==="class"?e.className=p[k]:e[k]=p[k];e.append(...c);return e};
+const NS="http://www.w3.org/2000/svg",sv=(t,a={},s)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e};
+const num=(x,d=2)=>x==null?"\u2013":x.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d});
+const whole=new Set(["trades","longest_losing_streak","skipped_entries","max_drawdown_days"]);
+const label=k=>{const s=k.replace(/_percent$/," %").replaceAll("_"," ");return k==="cagr_percent"?"CAGR %":s[0].toUpperCase()+s.slice(1)};
+document.title=(S.name||"Strategy")+" \u2013 Crimson backtest report";
+document.getElementById("name").textContent=S.name||"Strategy";
+document.getElementById("about").textContent=S.description||"";
+const T=R.timeframe||S.timeframe,TF=T!==S.timeframe?"timeframe "+T:"";
+const P=Object.entries(R.params||{}).map(([k,v])=>k+" "+v).join(", ");
+document.getElementById("used").textContent=(T?"Timeframe "+T+". ":"")+(P?"One backtest "+(R.results.length>1?"per ticker ":"")+"with "+P+". ":"")+(S.sweep?"To try every combination in the file's \"sweep\" section and rank the best, use bin/bt sweep with the strategy file.":"");
+const views=[];if(R.combined)views.push({ticker:"All tickers",...R.combined});views.push(...R.results);
+function chart(points,fmt,color,zero){
+ const W=1000,H=zero?170:300,L=74,B=24,T=10,ys=points.map(p=>p[1]);
+ let lo=Math.min(...ys),hi=Math.max(...ys);if(zero)hi=0;if(hi===lo){hi+=1;lo-=1}
+ const X=i=>L+(W-L-8)*(points.length<2?0:i/(points.length-1)),Y=v=>T+(H-T-B)*(hi-v)/(hi-lo);
+ const g=sv("svg",{viewBox:`0 0 ${W} ${H}`,role:"img"});
+ for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4;g.append(sv("line",{x1:L,x2:W-8,y1:Y(v),y2:Y(v),stroke:"var(--line)"}),sv("text",{x:L-8,y:Y(v)+4,"text-anchor":"end"},fmt(v)))}
+ const ticks=Math.min(6,points.length);for(let i=0;i<ticks;i++){const k=ticks<2?0:Math.round(i*(points.length-1)/(ticks-1));g.append(sv("text",{x:X(k),y:H-4,"text-anchor":i===0?"start":i===ticks-1?"end":"middle"},points[k][0]))}
+ const d=points.map((p,i)=>(i?"L":"M")+X(i).toFixed(1)+" "+Y(p[1]).toFixed(1)).join("");
+ if(zero)g.append(sv("path",{d:d+`L${X(points.length-1)} ${Y(0)}L${X(0)} ${Y(0)}Z`,fill:color,"fill-opacity":.15}));
+ g.append(sv("path",{d,fill:"none",stroke:color,"stroke-width":1.75}));
+ const line=sv("line",{y1:T,y2:H-B,stroke:"var(--quiet)",visibility:"hidden"});g.append(line);
+ const tip=el("p");tip.textContent="\u00a0";
+ g.addEventListener("pointermove",e=>{const r=g.getBoundingClientRect(),x=(e.clientX-r.left)/r.width*W;const i=Math.max(0,Math.min(points.length-1,Math.round((x-L)/(W-L-8)*(points.length-1))));line.setAttribute("x1",X(i));line.setAttribute("x2",X(i));line.setAttribute("visibility","visible");tip.textContent=points[i][0]+": "+fmt(points[i][1])});
+ g.addEventListener("pointerleave",()=>{line.setAttribute("visibility","hidden");tip.textContent="\u00a0"});
+ return el("div",{},g,tip)}
+function tableOf(head,rows,left){const t=el("table");t.append(el("tr",{},...head.map((h,i)=>el("th",{class:i<left?"l":""},h))));for(const r of rows)t.append(el("tr",{},...r.map((c,i)=>el("td",{class:(i<left?"l":"")+(typeof c==="number"&&c<0?" neg":"")},typeof c==="number"?num(c):c))));return el("div",{class:"scroll"},t)}
+function show(v){
+ const b=document.getElementById("body");b.replaceChildren();
+ for(const w of v.warnings||[])b.append(el("p",{class:"warn"},w));
+ const g=el("div",{class:"grid"});for(const k in v.metrics)g.append(el("div",{},el("span",{},label(k)),el("b",{class:v.metrics[k]<0?"neg":""},num(v.metrics[k],whole.has(k)?0:2))));
+ b.append(el("h2",{},"Metrics"),g);
+ const d=v.daily_equity||[];
+ if(d.length){b.append(el("h2",{},"Equity at each day's close"),chart(d,x=>"$"+num(x,0),"var(--accent)",false));
+  let peak=v.metrics.start_equity;b.append(el("h2",{},"Drawdown from the peak"),chart(d.map(p=>{peak=Math.max(peak,p[1]);return[p[0],(p[1]/peak-1)*100]}),x=>num(x,1)+"%","var(--down)",true));
+  const months={};let prev=v.metrics.start_equity;for(const p of d){const m=p[0].slice(0,7);(months[m]??=[prev,0])[1]=p[1];prev=p[1]}
+  const names=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"],years=[...new Set(Object.keys(months).map(m=>m.slice(0,4)))];
+  b.append(el("h2",{},"Monthly return, %"),tableOf(["Year",...names],years.map(y=>[y,...names.map((_,i)=>{const m=months[y+"-"+String(i+1).padStart(2,"0")];return m?(m[1]/m[0]-1)*100:""})]),1))}
+ if(v.ticker==="All tickers"&&R.combined)b.append(el("h2",{},"By ticker"),tableOf(["Ticker","Net profit","Return %","Max drawdown %","Sharpe","Trades"],R.results.map(r=>[r.ticker,r.metrics.net_profit,r.metrics.total_return_percent,num(r.metrics.max_drawdown_percent),r.metrics.sharpe??"\u2013",num(r.metrics.trades,0)]),1));
+ if(v.trades&&v.trades.length){const h=el("h2",{},`Trades (${v.trades.length.toLocaleString("en-US")})`),box=el("div");let n=0;const more=el("button",{},"Show more");
+  const add=()=>{n=Math.min(n+100,v.trades.length);box.replaceChildren(tableOf(["Side","Entry","Exit","Reason","Entry price","Exit price","Shares","P&L","Return %"],v.trades.slice(0,n).map(t=>[t.side,t.entry_time.replace("T"," "),t.exit_time.replace("T"," "),t.exit_reason.replaceAll("_"," "),num(t.entry_price),num(t.exit_price),t.shares.toLocaleString("en-US"),t.pnl,t.return_percent]),4));more.hidden=n>=v.trades.length};
+  more.addEventListener("click",add);add();b.append(h,box,more)}
+ b.append(el("h2",{},"Strategy file"),...(P||TF?[el("p",{},"As written. This run used "+[TF,P].filter(Boolean).join(", ")+", which can differ from the file's own values.")]:[]),el("pre",{},JSON.stringify(S,null,2)),el("p",{},`Made with Crimson ${R.engine.version}. Experimental software, not financial advice. Simulated and past results do not predict future ones. Check results independently and use them at your own risk.`))}
+if(views.length>1){const s=el("select",{ariaLabel:"Ticker"},...views.map((v,i)=>el("option",{value:i},v.ticker)));s.addEventListener("change",()=>show(views[s.value]));document.getElementById("pick").append(s)}else document.getElementById("pick").append(el("p",{},views[0].ticker));
+show(views[0]);
+</script></body></html>
+"##
+
+/// Wrap a `bt run` result in a page. `<` is escaped so no text in the result can end the script.
+pub fn report_html(result: str) -> str {
+    let out = REPORT_HEAD.clone()
+    out.push(result.replace("<", "\\u003c"))
+    out.push(REPORT_TAIL)
+    out
+}

@@ -1,0 +1,109 @@
+{
+ "format_version": 1,
+ "files": [
+  {
+   "ticker": "NVDA",
+   "kind": "intraday",
+   "interval_minutes": 1,
+   "bars": 23530,
+   "first_day": 20261102,
+   "last_day": 20261130,
+   "hash": "dd716fff7aceee1a",
+   "from": "source",
+   "time_zone": "America/New_York",
+   "session": [
+    570,
+    960
+   ]
+  },
+  {
+   "ticker": "NVDA",
+   "kind": "daily",
+   "interval_minutes": 1440,
+   "bars": 869,
+   "first_day": 20230712,
+   "last_day": 20261224,
+   "hash": "ddfdd0f99eda4646",
+   "from": "source",
+   "time_zone": "America/New_York",
+   "session": [
+    570,
+    960
+   ]
+  },
+  {
+   "ticker": "SPY",
+   "kind": "intraday",
+   "interval_minutes": 1,
+   "bars": 21399,
+   "first_day": 20261102,
+   "last_day": 20261130,
+   "hash": "a14cc1fe7e419861",
+   "from": "source",
+   "time_zone": "America/New_York",
+   "session": [
+    570,
+    960
+   ]
+  },
+  {
+   "ticker": "SPY",
+   "kind": "daily",
+   "interval_minutes": 1440,
+   "bars": 868,
+   "first_day": 20230712,
+   "last_day": 20261224,
+   "hash": "b27d6b22f0ce1afa",
+   "from": "source",
+   "time_zone": "America/New_York",
+   "session": [
+    570,
+    960
+   ]
+  },
+  {
+   "ticker": "TSLA",
+   "kind": "intraday",
+   "interval_minutes": 1,
+   "bars": 22103,
+   "first_day": 20261102,
+   "last_day": 20261130,
+   "hash": "d4b00aeb2ee0fef9",
+   "from": "source",
+   "time_zone": "America/New_York",
+   "session": [
+    570,
+    960
+   ]
+  },
+  {
+   "ticker": "TSLA",
+   "kind": "daily",
+   "interval_minutes": 1440,
+   "bars": 869,
+   "first_day": 20230712,
+   "last_day": 20261224,
+   "hash": "a17696541df15a9c",
+   "from": "source",
+   "time_zone": "America/New_York",
+   "session": [
+    570,
+    960
+   ]
+  }
+ ],
+ "problems": {
+  "intraday": [],
+  "daily": [
+   {
+    "ticker": "SPY",
+    "at": "2024-12-19 00:00",
+    "problem": "price_outside_high_low",
+    "open": 591.36,
+    "high": 593.0,
+    "low": 585.85,
+    "close": 584.13445
+   }
+  ]
+ }
+}

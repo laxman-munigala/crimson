@@ -1,0 +1,680 @@
+/// Reading a strategy file. Every mistake names the field and says what is allowed.
+namespace bt
+
+pub struct IndSpec {
+    pub name: str
+    pub kind: str
+    /// Another ticker to read, or "" for the one being traded.
+    pub ticker: str
+    /// Minutes per bar; 1440 is daily and 10080 weekly.
+    pub tf: i64
+    pub source: str
+    pub shift: u64
+    pub args: Vec<f64>
+    pub outputs: Vec<str>
+}
+
+pub enum Level {
+    Percent { value: f64 }
+    Distance { of: Expr }
+    Price { at: Expr }
+    R { value: f64 }
+}
+
+pub struct Side {
+    pub entry: Cond
+    pub exit: Option<Cond>
+    pub stop: Option<Level>
+    pub target: Option<Level>
+}
+
+@derive(Copy)
+pub enum Sizing {
+    PercentEquity { value: f64 }
+    Dollars { value: f64 }
+    Shares { value: f64 }
+    RiskPercent { value: f64 }
+}
+
+/// Everything the simulator needs besides prices and signals.
+@derive(Copy)
+pub struct Rules {
+    pub capital: f64
+    pub sizing: Sizing
+    pub max_leverage: f64
+    pub whole_shares: bool
+    pub slippage: f64
+    pub fee_fill: f64
+    pub fee_share: f64
+    pub fee_percent: f64
+    pub trailing: bool
+    pub close_at_session_end: bool
+    pub max_bars: u64
+    pub enter_from: i64
+    pub enter_to: i64
+}
+
+pub struct CustomSpec {
+    pub name: str
+    pub params: Map<str, f64>
+}
+
+pub struct Strategy {
+    pub name: str
+    pub tickers: Vec<str>
+    pub tf_text: str
+    pub tf: i64
+    pub session: Session
+    pub from: i64
+    pub to: i64
+    pub indicators: Vec<IndSpec>
+    pub long: Option<Side>
+    pub short: Option<Side>
+    pub custom: Option<CustomSpec>
+    pub rules: Rules
+    /// Trading days in a year, for Sharpe, Sortino and volatility.
+    pub year_days: f64
+}
+
+pub struct SweepParam {
+    pub name: str
+    pub values: Vec<f64>
+}
+
+pub struct Sweep {
+    pub params: Vec<SweepParam>
+    pub filters: Vec<str>
+    pub rank_by: str
+    pub top: u64
+    pub min_trades: u64
+    pub test_from: i64
+}
+
+pub const MAX_COMBOS: u64 = 1000000
+
+priv fn join_names(xs: Vec<str>) -> str { std.text.join(xs, ", ") }
+
+priv fn at_field(field: str, key: str) -> str { if field.is_empty() { key.clone() } else { "$field.$key" } }
+
+priv fn object_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys.get(i).clone()) } }
+    out
+}
+
+priv fn check_object(v: std.json.Value, field: str, allowed: Vec<str>) fails { BadInput } {
+    let shown = if field.is_empty() { "strategy" } else { field.clone() }
+    if !v.is_object() { fail bad(shown, "must be an object") }
+    let seen: Vec<str> = []
+    for k in object_keys(v) {
+        if !allowed.contains(k) { fail bad(at_field(field, k), "unknown field; allowed here: ${join_names(allowed)}") }
+        if seen.contains(k) { fail bad(at_field(field, k), "appears twice") }
+        seen.push(k.clone())
+    }
+}
+
+priv fn text_of(v: std.json.Value, field: str) -> str fails { BadInput } {
+    match v.as_str() {
+        .Some(s) => s,
+        .None => fail bad(field, "must be text"),
+    }
+}
+
+/// A number, or "$name" for a parameter.
+priv fn number_of(v: std.json.Value, field: str, params: Map<str, f64>) -> f64 fails { BadInput } {
+    if v.as_str() is .Some(s) {
+        if s.starts_with("$") {
+            let key = s[1..]
+            match params.lookup(key) {
+                .Some(x) => return x,
+                .None => fail bad(field, "unknown parameter `$s`; add it under \"params\""),
+            }
+        }
+        fail bad(field, "must be a number or a parameter such as \"$$period\"")
+    }
+    match v.as_f64() {
+        .Some(x) => x,
+        .None => fail bad(field, "must be a number"),
+    }
+}
+
+@derive(Copy)
+priv struct Limits { low: f64, high: f64, whole: bool = false }
+
+priv fn number_in(v: std.json.Value, field: str, params: Map<str, f64>, lim: Limits) -> f64 fails { BadInput } {
+    let x = number_of(v, field, params)?
+    if !(x >= lim.low && x <= lim.high) {
+        fail bad(field, "must be between ${show_number(lim.low)} and ${show_number(lim.high)}, got ${show_number(x)}")
+    }
+    if lim.whole && x != x.floor() { fail bad(field, "must be a whole number, got ${show_number(x)}") }
+    x
+}
+
+/// Shortest text for a number, without a trailing ".0".
+pub fn show_number(x: f64) -> str {
+    let s = ""
+    if x == x.floor() && x.abs() < 1e15 { s.push_i64(x.to_i64()) } else { std.text.push_f64_shortest(mut s, x) }
+    s
+}
+
+priv fn number_field(v: std.json.Value, field: str, key: str, fallback: f64, params: Map<str, f64>, lim: Limits) -> f64 fails { BadInput } {
+    match v.get_view(key) {
+        .Some(x) => number_in(x, at_field(field, key), params, lim)?,
+        .None => fallback,
+    }
+}
+
+priv fn bool_field(v: std.json.Value, field: str, key: str, fallback: bool) -> bool fails { BadInput } {
+    match v.get_view(key) {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => b,
+            .None => fail bad(at_field(field, key), "must be true or false"),
+        },
+        .None => fallback,
+    }
+}
+
+/// Minutes in a timeframe such as "5m", "1h", "1d" or "1w".
+pub fn parse_timeframe(text: str, field: str) -> i64 fails { BadInput } {
+    let help = "must look like \"1m\", \"5m\", \"1h\", \"1d\" or \"1w\", got \"$text\""
+    if text == "1d" { return DAY_MINUTES }
+    if text == "1w" { return WEEK_MINUTES }
+    let n = text.len()
+    if n < 2 || n > 4 { fail bad(field, help) }
+    let unit = text.byte(n - 1)
+    if !text.is_char_boundary(n - 1) { fail bad(field, help) }
+    let count = std.num.parse_u64(text[..n - 1]) catch { _ => fail bad(field, help) }
+    let minutes: u64 = if unit == 'm' { count } else if unit == 'h' { count * 60 } else { 0 }
+    if minutes == 0 { fail bad(field, help) }
+    if minutes > 390 { fail bad(field, "intraday timeframes go up to 390 minutes; use \"1d\" for longer") }
+    minutes.to_i64()
+}
+
+priv fn is_leap(y: u64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+
+/// "2026-01-31" to 20260131.
+pub fn parse_date(text: str, field: str) -> i64 fails { BadInput } {
+    let help = "must be a date like \"2026-01-31\", got \"$text\""
+    if text.len() != 10 { fail bad(field, help) }
+    for i in 0..10u64 {
+        let c = text.byte(i)
+        if (i == 4 || i == 7) != (c == '-') || (c != '-' && !is_digit_byte(c)) { fail bad(field, help) }
+    }
+    let y = std.num.parse_u64(text[0..4]) ?? 0
+    let m = std.num.parse_u64(text[5..7]) ?? 0
+    let d = std.num.parse_u64(text[8..10]) ?? 0
+    let days: u64 = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap(y) { 29 } else { 28 },
+        _ => 0,
+    }
+    if d == 0 || d > days { fail bad(field, help) }
+    (y * 10000 + m * 100 + d).to_i64()
+}
+
+priv fn is_digit_byte(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// "09:45" to minutes after midnight.
+priv fn parse_time(text: str, field: str) -> i64 fails { BadInput } {
+    let help = "must be a time like \"09:45\", got \"$text\""
+    if text.len() != 5 { fail bad(field, help) }
+    for i in 0..5u64 {
+        let c = text.byte(i)
+        if (i == 2) != (c == ':') || (c != ':' && !is_digit_byte(c)) { fail bad(field, help) }
+    }
+    let h = std.num.parse_u64(text[0..2]) ?? 99
+    let m = std.num.parse_u64(text[3..5]) ?? 99
+    if h > 24 || m > 59 || (h == 24 && m > 0) { fail bad(field, help) }
+    (h * 60 + m).to_i64()
+}
+
+priv fn parse_rule(v: std.json.Value, field: str, params: Map<str, f64>, depth: u64) -> Cond fails { BadInput } {
+    if depth > 16 { fail bad(field, "conditions are nested too deeply") }
+    if v.as_str() is .Some(s) { return parse_cond(s, field, params)? }
+    let help = "must be a condition such as \"close > trend\", or an object with \"all\" or \"any\""
+    if !v.is_object() || v.len() != 1 { fail bad(field, help) }
+    let all = v.get_view("all") is .Some(_)
+    let key = if all { "all" } else { "any" }
+    let .Some(list) = v.get_view(key) else { fail bad(field, help) }
+    let where_ = at_field(field, key)
+    if !list.is_array() || list.len() == 0 { fail bad(where_, "must be a list with at least one condition") }
+    let items: Vec<Cond> = []
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { break }
+        items.push(parse_rule(x, "$where_[$i]", params, depth + 1)?)
+    }
+    if all { Cond.AllOf(items) } else { Cond.AnyOf(items) }
+}
+
+priv fn expr_field(v: std.json.Value, field: str, params: Map<str, f64>) -> Expr fails { BadInput } {
+    if v.as_str() is .Some(s) { return parse_expr(s, field, params)? }
+    Expr.Num(number_of(v, field, params)?)
+}
+
+/// A stop or target: exactly one way of placing it.
+priv fn parse_level(v: std.json.Value, field: str, params: Map<str, f64>, target: bool) -> Level fails { BadInput } {
+    let kinds: Vec<str> = if target { ["percent", "distance", "price", "r"] } else { ["percent", "distance", "price"] }
+    check_object(v, field, kinds)?
+    let keys = object_keys(v)
+    if keys.len() != 1 { fail bad(field, "give exactly one of: ${join_names(kinds)}") }
+    let key = keys[0].clone()
+    let at = at_field(field, key)
+    let .Some(x) = v.get_view(key) else { fail bad(at, "is missing") }
+    match key {
+        "percent" => Level.Percent(number_in(x, at, params, Limits { low: 0.0001, high: 1000.0 })?),
+        "r" => Level.R(number_in(x, at, params, Limits { low: 0.0001, high: 1000.0 })?),
+        "distance" => Level.Distance(expr_field(x, at, params)?),
+        _ => Level.Price(expr_field(x, at, params)?),
+    }
+}
+
+priv fn parse_opt_level(v: std.json.Value, field: str, key: str, params: Map<str, f64>) -> Option<Level> fails { BadInput } {
+    match v.get_view(key) {
+        .Some(x) => .Some(parse_level(x, at_field(field, key), params, key == "target")?),
+        .None => .None,
+    }
+}
+
+/// Read one side. `outer` supplies a stop or target the side doesn't set itself.
+priv fn parse_side(v: std.json.Value, field: str, outer: std.json.Value, params: Map<str, f64>) -> Side fails { BadInput } {
+    let .Some(entry) = v.get_view("entry") else { fail bad(at_field(field, "entry"), "is required") }
+    let exit: Option<Cond> = match v.get_view("exit") {
+        .Some(x) => .Some(parse_rule(x, at_field(field, "exit"), params, 0)?),
+        .None => .None,
+    }
+    let stop = if v.get_view("stop") is .Some(_) { parse_opt_level(v, field, "stop", params)? } else { parse_opt_level(outer, "", "stop", params)? }
+    let target = if v.get_view("target") is .Some(_) { parse_opt_level(v, field, "target", params)? } else { parse_opt_level(outer, "", "target", params)? }
+    if (target is .Some(.R(_))) && stop.is_none() { fail bad("target.r", "needs a stop, because R is the distance to the stop") }
+    Side { entry: parse_rule(entry, at_field(field, "entry"), params, 0)?, exit, stop, target }
+}
+
+priv fn is_plain_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 40 || is_digit_byte(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || is_digit_byte(c)) { return false }
+    }
+    true
+}
+
+/// Tickers become file names, so only plain characters are allowed.
+pub fn checked_ticker(t: str, field: str) -> str fails { BadInput } {
+    let ok = !t.is_empty() && t.len() <= 20
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit_byte(c)
+        if !plain && (i == 0 || (c != '_' && c != '-')) { ok = false }
+    }
+    if !ok { fail bad(field, "\"$t\" is not a valid ticker") }
+    t.clone()
+}
+
+priv fn parse_indicator(name: str, v: std.json.Value, base_tf: i64, params: Map<str, f64>) -> IndSpec fails { BadInput } {
+    let field = "indicators.$name"
+    if !is_plain_name(name) { fail bad(field, "names use letters, digits and _, and don't start with a digit") }
+    if builtin_columns().contains(name) || name == "crosses_above" || name == "crosses_below" {
+        fail bad(field, "`$name` is already the name of something built in; pick another")
+    }
+    if !v.is_object() { fail bad(field, "must be an object") }
+    let kinds: Vec<str> = []
+    let .Some(kind_value) = v.get_view("type") else { fail bad("$field.type", "is required") }
+    let kind = text_of(kind_value, "$field.type")?
+    for ind in catalog() {
+        if ind.kind != kind {
+            kinds.push(ind.kind.clone())
+            continue
+        }
+        let allowed: Vec<str> = ["type", "shift", "ticker"]
+        if ind.any_timeframe { allowed.push("timeframe") }
+        if !ind.source.is_empty() { allowed.push("source") }
+        for s in ind.settings { allowed.push(s.name.clone()) }
+        check_object(v, field, allowed)?
+        let args: Vec<f64> = []
+        for s in ind.settings {
+            let lim = if s.whole { Limits { low: 1.0, high: 100000.0, whole: true } } else { Limits { low: 0.0001, high: 1000.0 } }
+            args.push(number_field(v, field, s.name, s.default, params, lim)?)
+        }
+        let source = ind.source.clone()
+        if v.get_view("source") is .Some(x) {
+            source = text_of(x, "$field.source")?
+            if !source_names().contains(source) { fail bad("$field.source", "must be one of: ${join_names(source_names())}") }
+        }
+        let tf = if ind.timeframe.is_empty() { base_tf } else { parse_timeframe(ind.timeframe, field)? }
+        if v.get_view("timeframe") is .Some(x) { tf = parse_timeframe(text_of(x, "$field.timeframe")?, "$field.timeframe")? }
+        let ticker = ""
+        if v.get_view("ticker") is .Some(x) { ticker = checked_ticker(text_of(x, "$field.ticker")?, "$field.ticker")? }
+        if (kind == "vwap" || kind == "opening_range") && tf >= DAY_MINUTES {
+            fail bad(field, "$kind needs an intraday timeframe")
+        }
+        if kind == "opening_range" && args[0].to_i64() % base_tf != 0 {
+            fail bad("$field.minutes", "must be a multiple of the strategy's timeframe")
+        }
+        if kind == "macd" && args[0] >= args[1] { fail bad("$field.fast", "must be smaller than slow") }
+        let shift = number_field(v, field, "shift", 0.0, params, Limits { low: 0.0, high: 100000.0, whole: true })?
+        return IndSpec { name: name.clone(), kind, ticker, tf, source, shift: shift.to_u64(), args, outputs: ind.outputs.clone() }
+    }
+    fail bad("$field.type", "unknown indicator \"$kind\"; use one of: ${join_names(kinds)}")
+}
+
+/// Every name a rule may use.
+pub fn known_names(indicators: Vec<IndSpec>) -> Vec<str> {
+    let out = builtin_columns()
+    for ind in indicators {
+        if ind.outputs.is_empty() { out.push(ind.name.clone()) }
+        for o in ind.outputs { out.push("${ind.name}.$o") }
+    }
+    out
+}
+
+priv fn check_names(used: Vec<str>, known: Vec<str>, field: str) fails { BadInput } {
+    for n in used {
+        if !known.contains(n) { fail bad(field, "unknown name `$n`; available: ${join_names(known)}") }
+    }
+}
+
+priv fn check_level(l: Option<Level>, known: Vec<str>, field: str) fails { BadInput } {
+    let used: Vec<str> = []
+    if l is .Some(level) {
+        match level {
+            .Distance(e) => expr_names(e, mut used),
+            .Price(e) => expr_names(e, mut used),
+            _ => (),
+        }
+    }
+    check_names(used, known, field)?
+}
+
+priv fn check_side(s: Option<Side>, known: Vec<str>, field: str) fails { BadInput } {
+    if s is .Some(side) {
+        let used: Vec<str> = []
+        cond_names(side.entry, mut used)
+        check_names(used, known, at_field(field, "entry"))?
+        if side.exit is .Some(c) {
+            let more: Vec<str> = []
+            cond_names(c, mut more)
+            check_names(more, known, at_field(field, "exit"))?
+        }
+        check_level(side.stop, known, at_field(field, "stop"))?
+        check_level(side.target, known, at_field(field, "target"))?
+    }
+}
+
+priv fn parse_sizing(root: std.json.Value, params: Map<str, f64>) -> Sizing fails { BadInput } {
+    let .Some(v) = root.get_view("size") else { return Sizing.PercentEquity(100.0) }
+    let kinds: Vec<str> = ["percent_equity", "dollars", "shares", "risk_percent"]
+    let allowed = kinds.clone()
+    allowed.push("max_leverage")
+    allowed.push("whole_shares")
+    check_object(v, "size", allowed)?
+    let found: Option<Sizing> = .None
+    let count: u64 = 0
+    for k in kinds {
+        let .Some(x) = v.get_view(k) else { continue }
+        count += 1
+        let at = "size.$k"
+        found = match k {
+            "percent_equity" => .Some(Sizing.PercentEquity(number_in(x, at, params, Limits { low: 0.0001, high: 1000.0 })?)),
+            "dollars" => .Some(Sizing.Dollars(number_in(x, at, params, Limits { low: 0.01, high: 1e12 })?)),
+            "shares" => .Some(Sizing.Shares(number_in(x, at, params, Limits { low: 0.000001, high: 1e12 })?)),
+            _ => .Some(Sizing.RiskPercent(number_in(x, at, params, Limits { low: 0.0001, high: 100.0 })?)),
+        }
+    }
+    if count > 1 { fail bad("size", "give only one of: ${join_names(kinds)}") }
+    found ?? Sizing.PercentEquity(100.0)
+}
+
+priv fn parse_rules(root: std.json.Value, params: Map<str, f64>) -> Rules fails { BadInput } {
+    let none = std.json.Value.Null
+    let costs: view std.json.Value = root.get_view("costs") ?? none
+    if root.get_view("costs") is .Some(c) {
+        check_object(c, "costs", ["slippage_percent", "commission_per_fill", "commission_per_share", "commission_percent"])?
+    }
+    let size: view std.json.Value = root.get_view("size") ?? none
+    let sizing = parse_sizing(root, params)?
+    let enter_from: i64 = 0
+    let enter_to: i64 = DAY_MINUTES
+    if root.get_view("entry_window") is .Some(w) {
+        check_object(w, "entry_window", ["from", "to"])?
+        if w.get_view("from") is .Some(x) { enter_from = parse_time(text_of(x, "entry_window.from")?, "entry_window.from")? }
+        if w.get_view("to") is .Some(x) { enter_to = parse_time(text_of(x, "entry_window.to")?, "entry_window.to")? }
+        if enter_to < enter_from { fail bad("entry_window.to", "must not be before \"from\"") }
+    }
+    let money = Limits { low: 0.0, high: 1e6 }
+    Rules {
+        capital: number_field(root, "", "capital", 100000.0, params, Limits { low: 1.0, high: 1e12 })?,
+        sizing,
+        max_leverage: number_field(size, "size", "max_leverage", 1.0, params, Limits { low: 0.01, high: 100.0 })?,
+        whole_shares: bool_field(size, "size", "whole_shares", true)?,
+        slippage: number_field(costs, "costs", "slippage_percent", 0.01, params, Limits { low: 0.0, high: 50.0 })? / 100.0,
+        fee_fill: number_field(costs, "costs", "commission_per_fill", 0.0, params, money)?,
+        fee_share: number_field(costs, "costs", "commission_per_share", 0.0, params, money)?,
+        fee_percent: number_field(costs, "costs", "commission_percent", 0.0, params, Limits { low: 0.0, high: 50.0 })? / 100.0,
+        trailing: bool_field(root, "", "trailing_stop", false)?,
+        close_at_session_end: bool_field(root, "", "close_at_session_end", false)?,
+        max_bars: number_field(root, "", "max_bars", 0.0, params, Limits { low: 0.0, high: 1e9, whole: true })?.to_u64(),
+        enter_from,
+        enter_to,
+    }
+}
+
+priv fn number_map(v: std.json.Value, field: str) -> Map<str, f64> fails { BadInput } {
+    let out: Map<str, f64> = Map.new()
+    if !v.is_object() { fail bad(field, "must be an object of names and numbers") }
+    for k in object_keys(v) {
+        let at = "$field.$k"
+        if !is_plain_name(k) { fail bad(at, "names use letters, digits and _, and don't start with a digit") }
+        if out.contains(k) { fail bad(at, "appears twice") }
+        let .Some(x) = v.get_view(k) else { continue }
+        match x.as_f64() {
+            .Some(n) => out.insert(k.clone(), n),
+            .None => fail bad(at, "must be a number"),
+        }
+    }
+    out
+}
+
+pub fn parse_params(root: std.json.Value) -> Map<str, f64> fails { BadInput } {
+    match root.get_view("params") {
+        .Some(v) => number_map(v, "params")?,
+        .None => Map.new(),
+    }
+}
+
+pub fn strategy_fields() -> Vec<str> {
+    [
+        "$$schema", "name", "description", "tickers", "timeframe", "session", "from", "to", "capital", "trading_days_per_year", "params",
+        "indicators", "entry", "exit", "long", "short", "custom", "stop", "target", "trailing_stop", "size", "costs",
+        "entry_window", "close_at_session_end", "max_bars", "sweep",
+    ]
+}
+
+/// Check a whole strategy and turn it into its final form, with `params` filled in.
+pub fn parse_strategy(root: std.json.Value, params: Map<str, f64>) -> Strategy fails { BadInput } {
+    check_object(root, "", strategy_fields())?
+    let name = match root.get_view("name") {
+        .Some(x) => text_of(x, "name")?,
+        .None => "strategy",
+    }
+    if root.get_view("description") is .Some(x) { let _ = text_of(x, "description")? }
+
+    let tickers: Vec<str> = []
+    let .Some(list) = root.get_view("tickers") else { fail bad("tickers", "is required, such as [\"SPY\"], or [\"*\"] for all") }
+    if !list.is_array() || list.len() == 0 { fail bad("tickers", "must be a list with at least one ticker") }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { break }
+        let t = text_of(x, "tickers[$i]")?
+        if t != "*" { t = checked_ticker(t, "tickers[$i]")? }
+        if t == "*" && list.len() > 1 { fail bad("tickers", "use \"*\" on its own") }
+        if tickers.contains(t) { fail bad("tickers[$i]", "$t is listed twice") }
+        tickers.push(t)
+    }
+
+    let .Some(tf_value) = root.get_view("timeframe") else { fail bad("timeframe", "is required, such as \"5m\" or \"1d\"") }
+    let tf_text = text_of(tf_value, "timeframe")?
+    let tf = parse_timeframe(tf_text, "timeframe")?
+    let session: Session = .Regular
+    if root.get_view("session") is .Some(x) {
+        session = match text_of(x, "session")? {
+            "regular" => .Regular,
+            "extended" => .Extended,
+            "all" => .All,
+            _ => fail bad("session", "must be \"regular\", \"extended\" or \"all\""),
+        }
+    }
+    let from: i64 = 0
+    let to: i64 = 99999999
+    if root.get_view("from") is .Some(x) { from = parse_date(text_of(x, "from")?, "from")? }
+    if root.get_view("to") is .Some(x) { to = parse_date(text_of(x, "to")?, "to")? }
+    if to < from { fail bad("to", "must not be before \"from\"") }
+
+    let indicators: Vec<IndSpec> = []
+    if root.get_view("indicators") is .Some(v) {
+        if !v.is_object() { fail bad("indicators", "must be an object of names and indicators") }
+        let seen: Vec<str> = []
+        for k in object_keys(v) {
+            if seen.contains(k) { fail bad("indicators.$k", "appears twice") }
+            seen.push(k.clone())
+            let .Some(x) = v.get_view(k) else { continue }
+            indicators.push(parse_indicator(k, x, tf, params)?)
+        }
+    }
+
+    let long: Option<Side> = .None
+    let short: Option<Side> = .None
+    let custom: Option<CustomSpec> = .None
+    let has_entry = root.get_view("entry") is .Some(_)
+    let has_exit = root.get_view("exit") is .Some(_)
+    let has_side = (root.get_view("long") is .Some(_)) || (root.get_view("short") is .Some(_))
+    if root.get_view("custom") is .Some(v) {
+        if has_entry || has_exit || has_side { fail bad("custom", "can't be combined with entry, exit, long or short") }
+        check_object(v, "custom", ["name", "params"])?
+        let .Some(n) = v.get_view("name") else { fail bad("custom.name", "is required") }
+        let given: Map<str, f64> = Map.new()
+        if v.get_view("params") is .Some(p) {
+            if !p.is_object() { fail bad("custom.params", "must be an object of names and numbers") }
+            for k in object_keys(p) {
+                let .Some(x) = p.get_view(k) else { continue }
+                given.insert(k.clone(), number_of(x, "custom.params.$k", params)?)
+            }
+        }
+        custom = .Some(CustomSpec { name: text_of(n, "custom.name")?, params: given })
+        check_level(parse_opt_level(root, "", "stop", params)?, known_names(indicators), "stop")?
+        check_level(parse_opt_level(root, "", "target", params)?, known_names(indicators), "target")?
+    } else if has_side {
+        if has_entry || has_exit { fail bad("entry", "put entry and exit inside \"long\" or \"short\", not beside them") }
+        if root.get_view("long") is .Some(v) {
+            check_object(v, "long", ["entry", "exit", "stop", "target"])?
+            long = .Some(parse_side(v, "long", root, params)?)
+        }
+        if root.get_view("short") is .Some(v) {
+            check_object(v, "short", ["entry", "exit", "stop", "target"])?
+            short = .Some(parse_side(v, "short", root, params)?)
+        }
+    } else {
+        if !has_entry { fail bad("entry", "is required, unless you use \"long\", \"short\" or \"custom\"") }
+        long = .Some(parse_side(root, "", root, params)?)
+    }
+
+    let known = known_names(indicators)
+    let short_only = has_side
+    check_side(long, known, if short_only { "long" } else { "" })?
+    check_side(short, known, "short")?
+
+    let rules = parse_rules(root, params)?
+    let any_stop = (root.get_view("stop") is .Some(_)) || side_has_stop(long) || side_has_stop(short)
+    let every_stop = if custom.is_some() { any_stop } else { side_is_covered(long) && side_is_covered(short) }
+    if (rules.sizing is .RiskPercent(_)) && !every_stop { fail bad("size.risk_percent", "needs a stop to measure the risk") }
+    if rules.trailing && !any_stop { fail bad("trailing_stop", "needs a stop to trail") }
+    if tf >= DAY_MINUTES {
+        if rules.close_at_session_end { fail bad("close_at_session_end", "needs an intraday timeframe") }
+        if root.get_view("entry_window") is .Some(_) { fail bad("entry_window", "needs an intraday timeframe") }
+    }
+    let year_days = number_field(root, "", "trading_days_per_year", 252.0, params, Limits { low: 1.0, high: 366.0 })?
+    Strategy { name, tickers, tf_text, tf, session, from, to, indicators, long, short, custom, rules, year_days }
+}
+
+priv fn side_has_stop(s: Option<Side>) -> bool { if s is .Some(x) { x.stop.is_some() } else { false } }
+
+priv fn side_is_covered(s: Option<Side>) -> bool { if s is .Some(x) { x.stop.is_some() } else { true } }
+
+/// The stop and target a custom strategy uses for both sides.
+pub fn shared_levels(root: std.json.Value, params: Map<str, f64>) -> (Option<Level>, Option<Level>) fails { BadInput } {
+    (parse_opt_level(root, "", "stop", params)?, parse_opt_level(root, "", "target", params)?)
+}
+
+pub fn metric_names() -> Vec<str> {
+    [
+        "net_profit", "total_return_percent", "cagr_percent", "sharpe", "sortino", "calmar", "profit_factor", "win_rate_percent",
+        "expectancy", "max_drawdown_percent",
+    ]
+}
+
+/// Read the "sweep" section: which parameters to vary, and how to rank the results.
+pub fn parse_sweep(root: std.json.Value, base: Map<str, f64>) -> Sweep fails { BadInput } {
+    let .Some(v) = root.get_view("sweep") else { fail bad("sweep", "is required for `bt sweep`") }
+    check_object(v, "sweep", ["params", "where", "rank_by", "top", "min_trades", "test_from"])?
+    let .Some(ps) = v.get_view("params") else { fail bad("sweep.params", "is required") }
+    if !ps.is_object() || ps.len() == 0 { fail bad("sweep.params", "must name at least one parameter") }
+    let params: Vec<SweepParam> = []
+    let combos: u64 = 1
+    for k in object_keys(ps) {
+        let at = "sweep.params.$k"
+        if !base.contains(k) { fail bad(at, "is not in \"params\"; give it a normal value there first") }
+        let .Some(x) = ps.get_view(k) else { continue }
+        let values: Vec<f64> = []
+        let empty: Map<str, f64> = Map.new()
+        if x.is_array() {
+            for i in 0..x.len() {
+                let .Some(y) = x.at_view(i) else { break }
+                values.push(number_of(y, "$at[$i]", empty)?)
+            }
+        } else {
+            check_object(x, at, ["from", "to", "step"])?
+            let any = Limits { low: -1e12, high: 1e12 }
+            let nan = std.f64.NAN
+            let from = number_field(x, at, "from", nan, empty, any)?
+            let to = number_field(x, at, "to", nan, empty, any)?
+            let step = number_field(x, at, "step", 1.0, empty, Limits { low: 1e-9, high: 1e12 })?
+            if from.is_nan() || to.is_nan() || to < from { fail bad(at, "needs \"from\" and \"to\", with to not below from") }
+            let count = ((to - from) / step + 1e-9).floor()
+            if count >= MAX_COMBOS.to_f64() { fail bad(at, "has too many values") }
+            for i in 0..count.to_u64() + 1 {
+                // Rounding keeps 0.1 steps readable: 0.3, not 0.30000000000000004.
+                values.push(((from + i.to_f64() * step) * 1e9).round() / 1e9)
+            }
+        }
+        if values.is_empty() { fail bad(at, "must have at least one value") }
+        combos = combos * values.len()
+        if combos > MAX_COMBOS { fail bad("sweep.params", "makes more than $MAX_COMBOS combinations") }
+        for p in params { if p.name == k { fail bad(at, "appears twice") } }
+        params.push(SweepParam { name: k.clone(), values })
+    }
+    let filters: Vec<str> = []
+    if v.get_view("where") is .Some(w) {
+        if !w.is_array() { fail bad("sweep.where", "must be a list such as [\"$$fast < $$slow\"]") }
+        for i in 0..w.len() {
+            let .Some(x) = w.at_view(i) else { break }
+            let text = text_of(x, "sweep.where[$i]")?
+            let c = parse_cond(text, "sweep.where[$i]", base)?
+            if const_cond(c).is_none() { fail bad("sweep.where[$i]", "may only use numbers and parameters such as $$fast") }
+            filters.push(text)
+        }
+    }
+    let rank_by = match v.get_view("rank_by") {
+        .Some(x) => text_of(x, "sweep.rank_by")?,
+        .None => "sharpe",
+    }
+    if !metric_names().contains(rank_by) { fail bad("sweep.rank_by", "must be one of: ${join_names(metric_names())}") }
+    let test_from: i64 = 0
+    if v.get_view("test_from") is .Some(x) { test_from = parse_date(text_of(x, "sweep.test_from")?, "sweep.test_from")? }
+    let empty: Map<str, f64> = Map.new()
+    Sweep {
+        params,
+        filters,
+        rank_by,
+        top: number_field(v, "sweep", "top", 20.0, empty, Limits { low: 1.0, high: 1e6, whole: true })?.to_u64(),
+        min_trades: number_field(v, "sweep", "min_trades", 1.0, empty, Limits { low: 0.0, high: 1e9, whole: true })?.to_u64(),
+        test_from,
+    }
+}

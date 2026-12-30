@@ -1,0 +1,24 @@
+{
+  "$schema": "../docs/strategy.schema.json",
+  "name": "Buy after three down days",
+  "description": "Uses the strategy written in Blood in engine/src/custom.blood.",
+  "tickers": [
+    "SPY"
+  ],
+  "timeframe": "1d",
+  "indicators": {
+    "trend": {
+      "type": "sma",
+      "period": 100
+    }
+  },
+  "custom": {
+    "name": "streak_reversal",
+    "params": {
+      "streak": 3
+    }
+  },
+  "stop": {
+    "percent": 5
+  }
+}

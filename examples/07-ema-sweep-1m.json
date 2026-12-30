@@ -1,0 +1,41 @@
+{
+  "$schema": "../docs/strategy.schema.json",
+  "name": "EMA cross",
+  "description": "Hold while the fast average is above the slow one. Made for bt sweep, which tries many pairs.",
+  "tickers": [
+    "SPY"
+  ],
+  "timeframe": "1m",
+  "params": {
+    "fast": 10,
+    "slow": 60
+  },
+  "indicators": {
+    "fast": {
+      "type": "ema",
+      "period": "$fast"
+    },
+    "slow": {
+      "type": "ema",
+      "period": "$slow"
+    }
+  },
+  "entry": "fast crosses_above slow",
+  "exit": "fast crosses_below slow",
+  "sweep": {
+    "params": {
+      "fast": {
+        "from": 5,
+        "to": 100,
+        "step": 5
+      },
+      "slow": {
+        "from": 110,
+        "to": 600,
+        "step": 10
+      }
+    },
+    "rank_by": "sharpe",
+    "top": 10
+  }
+}

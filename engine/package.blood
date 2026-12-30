@@ -1,0 +1,8 @@
+Package {
+    name: "bt"
+    version: "0.1.0"
+    toolchain: "0.0.26"
+    entry: "bt.main"
+    src: "src"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

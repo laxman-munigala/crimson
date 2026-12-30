@@ -1,0 +1,24 @@
+# Price data. Only the small sample in testdata/ is committed.
+/data/
+/prices/
+*.db
+*.duckdb
+*.wal
+
+# Made by the scripts and by the commands in the docs
+/results/
+/result.json
+/report.html
+/columns.csv
+/bin/
+.blood/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Private settings, editors and systems
+.env
+.vscode/
+.idea/
+.DS_Store

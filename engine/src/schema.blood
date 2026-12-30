@@ -1,0 +1,171 @@
+/// The JSON Schema for strategy files. Its indicator section is generated from the catalog.
+namespace bt
+
+const SCHEMA_HEAD: str = r##"{
+"$schema":"https://json-schema.org/draft/2020-12/schema",
+"title":"Crimson strategy",
+"description":"A strategy file for Crimson, a backtesting framework. Signals are read when a bar closes and fill at the next bar's open. Times are in the market time zone chosen at import, New York by default.",
+"type":"object",
+"additionalProperties":false,
+"required":["tickers","timeframe"],
+"oneOf":[
+ {"required":["entry"],"not":{"anyOf":[{"required":["long"]},{"required":["short"]},{"required":["custom"]}]}},
+ {"anyOf":[{"required":["long"]},{"required":["short"]}],"not":{"anyOf":[{"required":["entry"]},{"required":["exit"]},{"required":["custom"]}]}},
+ {"required":["custom"],"not":{"anyOf":[{"required":["entry"]},{"required":["exit"]},{"required":["long"]},{"required":["short"]}]}}
+],
+"properties":{
+ "$schema":{"type":"string"},
+ "name":{"type":"string","default":"strategy"},
+ "description":{"type":"string"},
+ "tickers":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string"},"description":"Tickers to trade, each with its own capital. [\"*\"] means every ticker that has volume."},
+ "timeframe":{"$ref":"#/$defs/timeframe"},
+ "session":{"enum":["regular","extended","all"],"default":"regular","description":"Which intraday bars to use: the regular session set at import (09:30-16:00 for US stocks), extended 04:00-20:00, or all."},
+ "from":{"$ref":"#/$defs/date","description":"First day to trade. Earlier bars still warm up indicators."},
+ "to":{"$ref":"#/$defs/date","description":"Last day to trade."},
+ "capital":{"$ref":"#/$defs/number","default":100000,"description":"Starting cash in dollars for each ticker."},
+ "trading_days_per_year":{"$ref":"#/$defs/number","default":252,"description":"Used to annualize Sharpe, Sortino and volatility. Use 365 for crypto."},
+ "params":{"type":"object","additionalProperties":{"type":"number"},"description":"Named numbers. Use one anywhere a number is allowed as \"$name\", and inside expressions as $name."},
+ "indicators":{"type":"object","additionalProperties":{"$ref":"#/$defs/indicator"},"description":"Indicators by the name your rules will use."},
+ "entry":{"$ref":"#/$defs/rule","description":"When to buy. Shorthand for long.entry."},
+ "exit":{"$ref":"#/$defs/rule","description":"When to sell. Shorthand for long.exit."},
+ "long":{"$ref":"#/$defs/side"},
+ "short":{"$ref":"#/$defs/side"},
+ "custom":{"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"enum":CUSTOM_NAMES},"params":{"type":"object","additionalProperties":{"$ref":"#/$defs/number"}}},"description":"A strategy written in Blood, in engine/src/custom.blood."},
+ "stop":{"$ref":"#/$defs/stop"},
+ "target":{"$ref":"#/$defs/target"},
+ "trailing_stop":{"type":"boolean","default":false,"description":"Move the stop with the best price since entry, keeping its first distance."},
+ "size":{"type":"object","additionalProperties":false,"description":"How much to trade. Give at most one of percent_equity, dollars, shares and risk_percent.","properties":{
+  "percent_equity":{"$ref":"#/$defs/number","default":100},
+  "dollars":{"$ref":"#/$defs/number"},
+  "shares":{"$ref":"#/$defs/number"},
+  "risk_percent":{"$ref":"#/$defs/number","description":"Percent of equity lost if the stop is hit. Needs a stop."},
+  "max_leverage":{"$ref":"#/$defs/number","default":1,"description":"Largest position as a multiple of equity."},
+  "whole_shares":{"type":"boolean","default":true}}},
+ "costs":{"type":"object","additionalProperties":false,"properties":{
+  "slippage_percent":{"$ref":"#/$defs/number","default":0.01,"description":"Price moved against you on each fill, in percent. Targets are limit orders and have none."},
+  "commission_per_fill":{"$ref":"#/$defs/number","default":0},
+  "commission_per_share":{"$ref":"#/$defs/number","default":0},
+  "commission_percent":{"$ref":"#/$defs/number","default":0}}},
+ "entry_window":{"type":"object","additionalProperties":false,"properties":{"from":{"$ref":"#/$defs/time"},"to":{"$ref":"#/$defs/time"}},"description":"Only enter on signals from bars that close in this window. Intraday only."},
+ "close_at_session_end":{"type":"boolean","default":false,"description":"Close any position at the last bar of the day. Intraday only."},
+ "max_bars":{"$ref":"#/$defs/number","default":0,"description":"Exit at the open after this many bars. 0 means no limit."},
+ "sweep":{"type":"object","additionalProperties":false,"required":["params"],"description":"Settings for bt sweep. bt run ignores this section.","properties":{
+  "params":{"type":"object","minProperties":1,"additionalProperties":{"oneOf":[
+   {"type":"array","minItems":1,"items":{"type":"number"}},
+   {"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"type":"number"},"to":{"type":"number"},"step":{"type":"number","exclusiveMinimum":0,"default":1}}}]}},
+  "where":{"type":"array","items":{"type":"string"},"description":"Skip combinations that break any of these, such as \"$fast < $slow\"."},
+  "rank_by":{"enum":METRIC_NAMES,"default":"sharpe"},
+  "top":{"type":"integer","minimum":1,"default":20},
+  "min_trades":{"type":"integer","minimum":0,"default":1},
+  "test_from":{"$ref":"#/$defs/date","description":"Rank on days before this date, and also report each result from this date on."}}}
+},
+"$defs":{
+ "number":{"oneOf":[{"type":"number"},{"type":"string","pattern":"^\\$[A-Za-z_][A-Za-z0-9_]*$"}]},
+ "timeframe":{"type":"string","pattern":"^([1-9][0-9]*m|[1-6]h|1d|1w)$","description":"Minutes or hours up to 390 minutes, one day or one week."},
+ "date":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+ "time":{"type":"string","pattern":"^[0-9]{2}:[0-9]{2}$"},
+ "rule":{"description":"A comparison such as \"close > trend\", using > < >= <= == != crosses_above crosses_below, with + - * / and parentheses. name[1] is one bar back.","oneOf":[
+  {"type":"string"},
+  {"type":"object","additionalProperties":false,"required":["all"],"properties":{"all":{"type":"array","minItems":1,"items":{"$ref":"#/$defs/rule"}}}},
+  {"type":"object","additionalProperties":false,"required":["any"],"properties":{"any":{"type":"array","minItems":1,"items":{"$ref":"#/$defs/rule"}}}}]},
+ "expression":{"type":["number","string"],"description":"A number, or an expression such as \"2 * atr\", read on the signal bar."},
+ "stop":{"type":"object","additionalProperties":false,"minProperties":1,"maxProperties":1,"properties":{
+  "percent":{"$ref":"#/$defs/number","description":"Percent from the fill price."},
+  "distance":{"$ref":"#/$defs/expression","description":"Dollars from the fill price."},
+  "price":{"$ref":"#/$defs/expression","description":"An exact price."}}},
+ "target":{"type":"object","additionalProperties":false,"minProperties":1,"maxProperties":1,"properties":{
+  "percent":{"$ref":"#/$defs/number"},"distance":{"$ref":"#/$defs/expression"},"price":{"$ref":"#/$defs/expression"},
+  "r":{"$ref":"#/$defs/number","description":"A multiple of the distance from the fill to the stop."}}},
+ "side":{"type":"object","additionalProperties":false,"required":["entry"],"properties":{
+  "entry":{"$ref":"#/$defs/rule"},"exit":{"$ref":"#/$defs/rule"},
+  "stop":{"$ref":"#/$defs/stop","description":"Used instead of the top-level stop."},
+  "target":{"$ref":"#/$defs/target","description":"Used instead of the top-level target."}}},
+ "indicator":{"oneOf":INDICATORS}
+}}"##
+
+priv fn names_json(names: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for n in names { w.str(n) }
+    w.end_array()
+    std.json.Writer.finish(move w)
+}
+
+priv fn indicators_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for ind in catalog() {
+        let about = ind.about.clone()
+        if !ind.outputs.is_empty() {
+            let shown: Vec<str> = []
+            for o in ind.outputs { shown.push("name.$o") }
+            about.push(". Use as ${std.text.join(shown, ", ")}")
+        }
+        w.begin_object()
+        w.field_str("description", about)
+        w.field_str("type", "object")
+        w.field_bool("additionalProperties", false)
+        w.key("required")
+        w.begin_array()
+        w.str("type")
+        w.end_array()
+        w.key("properties")
+        w.begin_object()
+        w.key("type")
+        w.begin_object()
+        w.field_str("const", ind.kind)
+        w.end_object()
+        for s in ind.settings {
+            w.key(s.name)
+            w.begin_object()
+            w.field_str("$$ref", "#/$$defs/number")
+            w.field_f64("default", s.default)
+            w.field_str("description", s.about)
+            w.end_object()
+        }
+        if !ind.source.is_empty() {
+            w.key("source")
+            w.begin_object()
+            w.key("enum")
+            w.begin_array()
+            for n in source_names() { w.str(n) }
+            w.end_array()
+            w.field_str("default", ind.source)
+            w.end_object()
+        }
+        if ind.any_timeframe {
+            w.key("timeframe")
+            w.begin_object()
+            w.field_str("$$ref", "#/$$defs/timeframe")
+            if !ind.timeframe.is_empty() { w.field_str("default", ind.timeframe) }
+            w.field_str("description", if ind.timeframe.is_empty() { "The strategy's timeframe unless set. Only completed bars are used" } else { "Only completed bars are used" })
+            w.end_object()
+        }
+        w.key("ticker")
+        w.begin_object()
+        w.field_str("type", "string")
+        w.field_str("description", "Read another ticker, such as VIX, instead of the one being traded")
+        w.end_object()
+        w.key("shift")
+        w.begin_object()
+        w.field_str("$$ref", "#/$$defs/number")
+        w.field_f64("default", 0.0)
+        w.field_str("description", "Use the value this many of the indicator's own bars ago")
+        w.end_object()
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    std.json.Writer.finish(move w)
+}
+
+/// The full schema, indented.
+pub fn strategy_schema() -> str fails { std.json.Bad } {
+    let text = SCHEMA_HEAD
+        .replace("CUSTOM_NAMES", names_json(custom_names()))
+        .replace("METRIC_NAMES", names_json(metric_names()))
+        .replace("INDICATORS", indicators_json())
+    let out = std.json.format_pretty(text)?
+    out.push("\n")
+    out
+}

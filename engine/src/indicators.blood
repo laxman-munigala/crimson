@@ -1,0 +1,276 @@
+/// Indicators. Each takes whole columns and returns a column of the same length, with NaN until it
+/// has enough bars. Starting values and smoothing follow TA-Lib wherever TA-Lib has the indicator.
+namespace bt
+
+pub struct Pair {
+    pub a: Vec<f64>
+    pub b: Vec<f64>
+}
+
+pub struct Triple {
+    pub a: Vec<f64>
+    pub b: Vec<f64>
+    pub c: Vec<f64>
+}
+
+pub fn nans(n: u64) -> Vec<f64> { Vec.filled(n, std.f64.NAN) }
+
+/// Simple moving average over `p` bars, starting at bar `from`.
+priv fn sma_from(x: [f64], p: u64, from: u64) -> Vec<f64> requires p > 0 {
+    let n = x.len()
+    let out = nans(n)
+    if n < from + p { return out }
+    let k = p.to_f64()
+    let sum: f64 = 0.0
+    for i in from..from + p - 1 { sum += x[i] }
+    for i in from + p - 1..n {
+        sum += x[i]
+        out[i] = sum / k
+        sum -= x[i + 1 - p]
+    }
+    out
+}
+
+pub fn sma(x: [f64], p: u64) -> Vec<f64> { sma_from(x, p, 0) }
+
+/// Exponential moving average seeded with the simple average of the `p` bars from `from`.
+priv fn ema_from(x: [f64], p: u64, from: u64) -> Vec<f64> requires p > 0 {
+    let n = x.len()
+    let out = nans(n)
+    if n < from + p { return out }
+    let sum: f64 = 0.0
+    for i in from..from + p { sum += x[i] }
+    let e = sum / p.to_f64()
+    let k = 2.0 / (p.to_f64() + 1.0)
+    out[from + p - 1] = e
+    for i in from + p..n {
+        e += k * (x[i] - e)
+        out[i] = e
+    }
+    out
+}
+
+pub fn ema(x: [f64], p: u64) -> Vec<f64> { ema_from(x, p, 0) }
+
+/// MACD line, signal and histogram. The fast average starts late enough to line up with the slow.
+pub fn macd(x: [f64], fast: u64, slow: u64, signal: u64) -> Triple
+    requires fast > 0 && fast < slow && signal > 0
+{
+    let n = x.len()
+    let f = ema_from(x, fast, slow - fast)
+    let s = ema_from(x, slow, 0)
+    let line = nans(n)
+    for i in slow - 1..n { line[i] = f[i] - s[i] }
+    let sig = ema_from(line, signal, slow - 1)
+    let hist = nans(n)
+    for i in 0..n {
+        hist[i] = line[i] - sig[i]
+        if sig[i].is_nan() { line[i] = std.f64.NAN }
+    }
+    Triple { a: line, b: sig, c: hist }
+}
+
+/// Relative strength index with Wilder smoothing.
+pub fn rsi(x: [f64], p: u64) -> Vec<f64> requires p > 0 {
+    let n = x.len()
+    let out = nans(n)
+    if n <= p { return out }
+    let k = p.to_f64()
+    let gain: f64 = 0.0
+    let loss: f64 = 0.0
+    for i in 1..p + 1 {
+        let d = x[i] - x[i - 1]
+        if d > 0.0 { gain += d } else { loss -= d }
+    }
+    gain /= k
+    loss /= k
+    out[p] = if gain + loss > 1e-14 { 100.0 * gain / (gain + loss) } else { 0.0 }
+    for i in p + 1..n {
+        let d = x[i] - x[i - 1]
+        let up: f64 = if d > 0.0 { d } else { 0.0 }
+        let down: f64 = if d < 0.0 { -d } else { 0.0 }
+        gain = (gain * (k - 1.0) + up) / k
+        loss = (loss * (k - 1.0) + down) / k
+        out[i] = if gain + loss > 1e-14 { 100.0 * gain / (gain + loss) } else { 0.0 }
+    }
+    out
+}
+
+/// Rate of change in percent over `p` bars.
+pub fn roc(x: [f64], p: u64) -> Vec<f64> requires p > 0 {
+    let n = x.len()
+    let out = nans(n)
+    for i in p..n { out[i] = if x[i - p] != 0.0 { (x[i] / x[i - p] - 1.0) * 100.0 } else { 0.0 } }
+    out
+}
+
+/// The larger of the bar's own range and its distance from the previous close.
+priv fn true_range(high: f64, low: f64, prev_close: f64) -> f64 {
+    let hl = high - low
+    let hc = (high - prev_close).abs()
+    let lc = (low - prev_close).abs()
+    hl.max(hc.max(lc))
+}
+
+/// Average true range with Wilder smoothing.
+pub fn atr(high: [f64], low: [f64], close: [f64], p: u64) -> Vec<f64> requires p > 0 {
+    let n = close.len()
+    let out = nans(n)
+    if n <= p { return out }
+    let k = p.to_f64()
+    let v: f64 = 0.0
+    for i in 1..p + 1 { v += true_range(high[i], low[i], close[i - 1]) }
+    v /= k
+    out[p] = v
+    for i in p + 1..n {
+        v = (v * (k - 1.0) + true_range(high[i], low[i], close[i - 1])) / k
+        out[i] = v
+    }
+    out
+}
+
+/// ATR as a percentage of the close.
+pub fn atr_percent(high: [f64], low: [f64], close: [f64], p: u64) -> Vec<f64> requires p > 0 {
+    let out = atr(high, low, close, p)
+    for i in 0..out.len() { out[i] = out[i] / close[i] * 100.0 }
+    out
+}
+
+/// Average daily range: the mean of high minus low.
+pub fn adr(high: [f64], low: [f64], p: u64) -> Vec<f64> requires p > 0 {
+    let r = Vec.with_capacity<f64>(high.len())
+    for i in 0..high.len() { r.push(high[i] - low[i]) }
+    sma(r, p)
+}
+
+/// Average daily range in percent: the mean of (high / low - 1) x 100.
+pub fn adr_percent(high: [f64], low: [f64], p: u64) -> Vec<f64> requires p > 0 {
+    let r = Vec.with_capacity<f64>(high.len())
+    for i in 0..high.len() { r.push((high[i] / low[i] - 1.0) * 100.0) }
+    sma(r, p)
+}
+
+/// Bollinger Bands: upper, middle and lower, using the population standard deviation.
+pub fn bbands(x: [f64], p: u64, width: f64) -> Triple requires p > 0 {
+    let n = x.len()
+    let mid = sma(x, p)
+    let up = nans(n)
+    let down = nans(n)
+    for i in p - 1..n {
+        let m = mid[i]
+        let s: f64 = 0.0
+        for j in i + 1 - p..i + 1 {
+            let d = x[j] - m
+            s += d * d
+        }
+        let w = width * (s / p.to_f64()).sqrt()
+        up[i] = m + w
+        down[i] = m - w
+    }
+    Triple { a: up, b: mid, c: down }
+}
+
+/// Highest value of the last `p` bars, this bar included.
+pub fn highest(x: [f64], p: u64) -> Vec<f64> requires p > 0 {
+    let n = x.len()
+    let out = nans(n)
+    let at: u64 = 0
+    for i in 0..n {
+        if i >= p && at < i + 1 - p {
+            at = i + 1 - p
+            for j in at + 1..i + 1 { if x[j] >= x[at] { at = j } }
+        } else {
+            if x[i] >= x[at] { at = i }
+        }
+        if i + 1 >= p { out[i] = x[at] }
+    }
+    out
+}
+
+/// Lowest value of the last `p` bars, this bar included.
+pub fn lowest(x: [f64], p: u64) -> Vec<f64> requires p > 0 {
+    let n = x.len()
+    let out = nans(n)
+    let at: u64 = 0
+    for i in 0..n {
+        if i >= p && at < i + 1 - p {
+            at = i + 1 - p
+            for j in at + 1..i + 1 { if x[j] <= x[at] { at = j } }
+        } else {
+            if x[i] <= x[at] { at = i }
+        }
+        if i + 1 >= p { out[i] = x[at] }
+    }
+    out
+}
+
+/// Slow stochastic: %K smoothed over `smooth` bars, and %D, its average over `d` bars.
+pub fn stochastic(high: [f64], low: [f64], close: [f64], p: u64, smooth: u64, d: u64) -> Pair
+    requires p > 0 && smooth > 0 && d > 0
+{
+    let n = close.len()
+    let hh = highest(high, p)
+    let ll = lowest(low, p)
+    let raw = nans(n)
+    for i in p - 1..n {
+        let span = hh[i] - ll[i]
+        raw[i] = if span > 0.0 { (close[i] - ll[i]) / span * 100.0 } else { 0.0 }
+    }
+    let k_line = sma_from(raw, smooth, p - 1)
+    let d_line = sma_from(k_line, d, p + smooth - 2)
+    for i in 0..n { if d_line[i].is_nan() { k_line[i] = std.f64.NAN } }
+    Pair { a: k_line, b: d_line }
+}
+
+/// Volume-weighted average price since the first bar of each day, from the typical price.
+pub fn vwap(b: Bars) -> Vec<f64> {
+    let n = b.len()
+    let out = nans(n)
+    let pv: f64 = 0.0
+    let vol: f64 = 0.0
+    for i in 0..n {
+        if i == 0 || b.day[i] != b.day[i - 1] {
+            pv = 0.0
+            vol = 0.0
+        }
+        pv += (b.high[i] + b.low[i] + b.close[i]) / 3.0 * b.volume[i]
+        vol += b.volume[i]
+        if vol > 0.0 { out[i] = pv / vol }
+    }
+    out
+}
+
+/// Volume divided by the average volume of the `p` bars before it.
+pub fn relative_volume(volume: [f64], p: u64) -> Vec<f64> requires p > 0 {
+    let n = volume.len()
+    let avg = sma(volume, p)
+    let out = nans(n)
+    for i in p..n { if avg[i - 1] > 0.0 { out[i] = volume[i] / avg[i - 1] } }
+    out
+}
+
+/// High and low of the first `minutes` of the regular session, known from the bar that completes it.
+pub fn opening_range(b: Bars, minutes: i64) -> Pair {
+    let n = b.len()
+    let hi = nans(n)
+    let lo = nans(n)
+    let h: f64 = std.f64.NAN
+    let l: f64 = std.f64.NAN
+    for i in 0..n {
+        if i == 0 || b.day[i] != b.day[i - 1] {
+            h = std.f64.NAN
+            l = std.f64.NAN
+        }
+        let end = b.session_open[i] + minutes
+        if b.minute[i] >= b.session_open[i] && b.minute[i] < end {
+            if h.is_nan() || b.high[i] > h { h = b.high[i] }
+            if l.is_nan() || b.low[i] < l { l = b.low[i] }
+        }
+        let closes = b.minute[i] + (b.close_ts[i] - b.ts[i]) / 60000
+        if closes >= end {
+            hi[i] = h
+            lo[i] = l
+        }
+    }
+    Pair { a: hi, b: lo }
+}

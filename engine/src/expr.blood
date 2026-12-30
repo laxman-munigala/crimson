@@ -1,0 +1,397 @@
+/// The small expression language used in rule files, such as "close > trend * 1.01".
+/// Conditions are evaluated a whole column at a time, which keeps rule files close to native speed.
+namespace bt
+
+@derive(Copy, Eq)
+pub enum CmpOp { Gt, Lt, Ge, Le, Eq, Ne, CrossAbove, CrossBelow }
+
+@derive(Copy, Eq)
+pub enum NumOp { Add, Sub, Mul, Div }
+
+pub enum Expr {
+    Num { value: f64 }
+    /// A column by name, read `lag` bars back.
+    Ref { name: str, lag: u64 }
+    Neg { of: Box<Expr> }
+    Bin { op: NumOp, left: Box<Expr>, right: Box<Expr> }
+}
+
+pub enum Cond {
+    AllOf { items: Vec<Cond> }
+    AnyOf { items: Vec<Cond> }
+    Cmp { op: CmpOp, left: Expr, right: Expr }
+}
+
+@derive(Eq)
+enum Tok {
+    Number { value: f64 }
+    Name { text: str }
+    Sym { text: str }
+}
+
+priv fn is_name_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn tokenize(text: str, field: str) -> Vec<Tok> fails { BadInput } {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        if c == ' ' || c == '\t' {
+            i += 1
+            continue
+        }
+        let start = i
+        if is_digit(c) || (c == '.' && i + 1 < n && is_digit(text.byte(i + 1))) {
+            while i < n && (is_digit(text.byte(i)) || text.byte(i) == '.') { i += 1 }
+            let word = text[start..i]
+            let v = std.num.parse_f64(word) catch { _ => fail bad(field, "`$word` is not a number") }
+            out.push(.Number(v))
+        } else if is_name_start(c) {
+            i += 1
+            while i < n && (is_name_start(text.byte(i)) || is_digit(text.byte(i)) || text.byte(i) == '.') { i += 1 }
+            out.push(.Name(text[start..i].clone()))
+        } else {
+            let two = i + 1 < n && text.byte(i + 1) == '=' && (c == '>' || c == '<' || c == '=' || c == '!')
+            i += if two { 2 } else { 1 }
+            if !text.is_char_boundary(i) { fail bad(field, "only plain ASCII is allowed in `$text`") }
+            let sym = text[start..i].clone()
+            let known = match sym {
+                ">" | "<" | ">=" | "<=" | "==" | "!=" | "+" | "-" | "*" | "/" | "(" | ")" | "[" | "]" => true,
+                _ => false,
+            }
+            if !known { fail bad(field, "unexpected `$sym` in `$text`") }
+            out.push(.Sym(sym))
+        }
+    }
+    out
+}
+
+struct Parser {
+    toks: Vec<Tok>
+    at: u64 = 0
+    depth: u64 = 0
+    text: str
+    field: str
+    params: Map<str, f64>
+}
+
+priv fn peek_sym(p: Parser, want: str) -> bool {
+    if p.at >= p.toks.len() { return false }
+    match p.toks[p.at] {
+        .Sym(t) => t == want,
+        _ => false,
+    }
+}
+
+priv fn trouble(p: Parser, why: str) -> BadInput { bad(p.field, "$why in `${p.text}`") }
+
+priv fn number_param(p: Parser, name: str) -> f64 fails { BadInput } {
+    let key = name[1..]
+    match p.params.lookup(key) {
+        .Some(v) => v,
+        .None => fail trouble(p, "unknown parameter `$name`"),
+    }
+}
+
+priv fn parse_atom(mut p: Parser) -> Expr fails { BadInput } {
+    if p.at >= p.toks.len() { fail trouble(p, "something is missing at the end") }
+    p.depth += 1
+    if p.depth > 64 { fail trouble(p, "too many nested parentheses") }
+    let result: Expr = match p.toks[p.at].clone() {
+        .Number(value) => {
+            p.at += 1
+            Expr.Num(value)
+        }
+        .Name(name) => {
+            p.at += 1
+            if name.starts_with("$") {
+                Expr.Num(number_param(p, name)?)
+            } else {
+                let lag: u64 = 0
+                if peek_sym(p, "[") {
+                    p.at += 1
+                    let back: f64 = if p.at < p.toks.len() {
+                        match p.toks[p.at] {
+                            .Number(v) => v,
+                            _ => -1.0,
+                        }
+                    } else { -1.0 }
+                    p.at += 1
+                    if back < 0.0 || back != back.floor() || back > 100000.0 || !peek_sym(p, "]") {
+                        fail trouble(p, "write a whole number of bars back, like `$name[1]`,")
+                    }
+                    p.at += 1
+                    lag = back.to_u64()
+                }
+                Expr.Ref { name, lag }
+            }
+        }
+        .Sym(sym) => {
+            if sym == "-" {
+                p.at += 1
+                let inner = parse_atom(mut p)?
+                Expr.Neg(Box.new(move inner))
+            } else if sym == "(" {
+                p.at += 1
+                let inner = parse_sum(mut p)?
+                if !peek_sym(p, ")") { fail trouble(p, "missing `)`") }
+                p.at += 1
+                inner
+            } else {
+                fail trouble(p, "unexpected `$sym`")
+            }
+        }
+    }
+    p.depth -= 1
+    result
+}
+
+priv fn parse_product(mut p: Parser) -> Expr fails { BadInput } {
+    let left = parse_atom(mut p)?
+    while peek_sym(p, "*") || peek_sym(p, "/") {
+        let op: NumOp = if peek_sym(p, "*") { .Mul } else { .Div }
+        p.at += 1
+        let right = parse_atom(mut p)?
+        left = Expr.Bin { op, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_sum(mut p: Parser) -> Expr fails { BadInput } {
+    let left = parse_product(mut p)?
+    while peek_sym(p, "+") || peek_sym(p, "-") {
+        let op: NumOp = if peek_sym(p, "+") { .Add } else { .Sub }
+        p.at += 1
+        let right = parse_product(mut p)?
+        left = Expr.Bin { op, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn new_parser(text: str, field: str, params: Map<str, f64>) -> Parser fails { BadInput } {
+    if text.len() > 2000 { fail bad(field, "an expression can be at most 2000 characters") }
+    Parser { toks: tokenize(text, field)?, text: text.clone(), field: field.clone(), params: params.clone() }
+}
+
+/// Parse a number-valued expression such as "2 * atr".
+pub fn parse_expr(text: str, field: str, params: Map<str, f64>) -> Expr fails { BadInput } {
+    let p = new_parser(text, field, params)?
+    let e = parse_sum(mut p)?
+    if p.at < p.toks.len() { fail trouble(p, "unexpected extra text") }
+    e
+}
+
+/// Parse one comparison such as "close crosses_above vwap".
+pub fn parse_cond(text: str, field: str, params: Map<str, f64>) -> Cond fails { BadInput } {
+    let p = new_parser(text, field, params)?
+    let left = parse_sum(mut p)?
+    let word = ""
+    if p.at < p.toks.len() {
+        word = match p.toks[p.at] {
+            .Name(t) => t.clone(),
+            .Sym(t) => t.clone(),
+            .Number(_) => "",
+        }
+    }
+    let op: CmpOp = match word {
+        ">" => .Gt,
+        "<" => .Lt,
+        ">=" => .Ge,
+        "<=" => .Le,
+        "==" => .Eq,
+        "!=" => .Ne,
+        "crosses_above" => .CrossAbove,
+        "crosses_below" => .CrossBelow,
+        _ => fail trouble(p, "expected one of > < >= <= == != crosses_above crosses_below"),
+    }
+    p.at += 1
+    let right = parse_sum(mut p)?
+    if p.at < p.toks.len() { fail trouble(p, "only one comparison is allowed per condition") }
+    Cond.Cmp { op, left, right }
+}
+
+/// Collect every column name an expression reads.
+pub fn expr_names(e: Expr, mut out: Vec<str>) {
+    match e {
+        .Num(_) => (),
+        .Ref { name, .. } => out.push(name.clone()),
+        .Neg(of) => expr_names(of.view(), mut out),
+        .Bin { left, right, .. } => {
+            expr_names(left.view(), mut out)
+            expr_names(right.view(), mut out)
+        }
+    }
+}
+
+pub fn cond_names(c: Cond, mut out: Vec<str>) {
+    match c {
+        .AllOf(items) => for x in items { cond_names(x, mut out) },
+        .AnyOf(items) => for x in items { cond_names(x, mut out) },
+        .Cmp { left, right, .. } => {
+            expr_names(left, mut out)
+            expr_names(right, mut out)
+        }
+    }
+}
+
+/// Which column each name in a strategy refers to.
+pub struct Scope {
+    pub names: Map<str, u64>
+}
+
+enum Val {
+    Const { value: f64 }
+    Col { at: u64 }
+    Own { col: Vec<f64> }
+}
+
+@inline
+priv fn arith(op: NumOp, a: f64, b: f64) -> f64 {
+    match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => a * b,
+        .Div => a / b,
+    }
+}
+
+priv fn slice_of(v: Val, cols: Vec<Vec<f64>>) -> [f64] from { v, cols } {
+    match v {
+        .Col(at) => cols[at].view_of(),
+        .Own(col) => col.view_of(),
+        .Const(_) => cols[0].view_of(),
+    }
+}
+
+priv fn eval(e: Expr, scope: Scope, cols: Vec<Vec<f64>>, n: u64) -> Val {
+    match e {
+        .Num(value) => Val.Const(value),
+        .Ref { name, lag } => {
+            let at = scope.names.lookup(name) ?? 0
+            if lag == 0 { return Val.Col(at) }
+            let src: [f64] = cols[at]
+            let out = Vec.with_capacity<f64>(n)
+            for i in 0..n { out.push(if i >= lag { src[i - lag] } else { std.f64.NAN }) }
+            Val.Own(out)
+        }
+        .Neg(of) => {
+            let v = eval(of.view(), scope, cols, n)
+            if v is .Const(x) { return Val.Const(-x) }
+            let src = slice_of(v, cols)
+            let out = Vec.with_capacity<f64>(n)
+            for i in 0..n { out.push(-src[i]) }
+            Val.Own(out)
+        }
+        .Bin { op, left, right } => {
+            let a = eval(left.view(), scope, cols, n)
+            let b = eval(right.view(), scope, cols, n)
+            if a is .Const(x) {
+                if b is .Const(y) { return Val.Const(arith(op, x, y)) }
+            }
+            let out = Vec.with_capacity<f64>(n)
+            if a is .Const(x) {
+                let bs = slice_of(b, cols)
+                for i in 0..n { out.push(arith(op, x, bs[i])) }
+            } else if b is .Const(y) {
+                let xs = slice_of(a, cols)
+                for i in 0..n { out.push(arith(op, xs[i], y)) }
+            } else {
+                let xs = slice_of(a, cols)
+                let bs = slice_of(b, cols)
+                for i in 0..n { out.push(arith(op, xs[i], bs[i])) }
+            }
+            Val.Own(out)
+        }
+    }
+}
+
+/// Evaluate an expression to a full column.
+pub fn eval_column(e: Expr, scope: Scope, cols: Vec<Vec<f64>>, n: u64) -> Vec<f64> {
+    let v = eval(e, scope, cols, n)
+    match move v {
+        .Const(value) => Vec.filled(n, value),
+        .Col(at) => cols[at].clone(),
+        .Own(col) => col,
+    }
+}
+
+@inline
+priv fn holds(op: CmpOp, a: f64, b: f64, pa: f64, pb: f64) -> bool {
+    match op {
+        .Gt => a > b,
+        .Lt => a < b,
+        .Ge => a >= b,
+        .Le => a <= b,
+        .Eq => a == b,
+        .Ne => a < b || a > b,
+        .CrossAbove => a > b && pa <= pb,
+        .CrossBelow => a < b && pa >= pb,
+    }
+}
+
+/// Evaluate a condition for every bar. Anything compared with a missing value is false.
+pub fn eval_cond(c: Cond, scope: Scope, cols: Vec<Vec<f64>>, n: u64) -> Vec<bool> {
+    match c {
+        .AllOf(items) => {
+            let out = Vec.filled(n, true)
+            for x in items {
+                let one = eval_cond(x, scope, cols, n)
+                for i in 0..n { out[i] = out[i] && one[i] }
+            }
+            out
+        }
+        .AnyOf(items) => {
+            let out = Vec.filled(n, false)
+            for x in items {
+                let one = eval_cond(x, scope, cols, n)
+                for i in 0..n { out[i] = out[i] || one[i] }
+            }
+            out
+        }
+        .Cmp { op, left, right } => {
+            let a = eval(left, scope, cols, n)
+            let b = eval(right, scope, cols, n)
+            let out = Vec.with_capacity<bool>(n)
+            let nan = std.f64.NAN
+            if b is .Const(y) {
+                if a is .Const(x) { return Vec.filled(n, holds(op, x, y, nan, nan)) }
+                let xs = slice_of(a, cols)
+                let px = nan
+                for i in 0..n {
+                    out.push(holds(op, xs[i], y, px, y))
+                    px = xs[i]
+                }
+            } else if a is .Const(x) {
+                let bs = slice_of(b, cols)
+                let pb = nan
+                for i in 0..n {
+                    out.push(holds(op, x, bs[i], x, pb))
+                    pb = bs[i]
+                }
+            } else {
+                let xs = slice_of(a, cols)
+                let bs = slice_of(b, cols)
+                let px = nan
+                let pb = nan
+                for i in 0..n {
+                    out.push(holds(op, xs[i], bs[i], px, pb))
+                    px = xs[i]
+                    pb = bs[i]
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Evaluate a condition made only of numbers and parameters. `.None` when it reads a column.
+pub fn const_cond(c: Cond) -> Option<bool> {
+    let names: Vec<str> = []
+    cond_names(c, mut names)
+    if names.len() > 0 { return .None }
+    let none: Vec<Vec<f64>> = []
+    let r = eval_cond(c, Scope { names: Map.new() }, none, 1)
+    .Some(r[0])
+}

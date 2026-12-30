@@ -1,0 +1,304 @@
+/// The simulator: one pass over the bars, one position at a time.
+///
+/// Order of events in a bar: orders from the previous bar's signals fill at the open, then the stop
+/// and target are checked against the bar's range, then the bar closes and new signals are read.
+namespace bt
+
+@derive(Copy, Eq)
+pub enum ExitReason { Signal, Stop, Target, SessionEnd, MaxBars, EndOfData }
+
+pub fn ExitReason.text(r: ExitReason) -> str {
+    match r {
+        .Signal => "signal",
+        .Stop => "stop",
+        .Target => "target",
+        .SessionEnd => "session_end",
+        .MaxBars => "max_bars",
+        .EndOfData => "end_of_data",
+    }
+}
+
+@derive(Copy)
+pub struct Trade {
+    pub long: bool
+    pub entry_bar: u64
+    pub exit_bar: u64
+    /// True when the exit was at the bar's close, not at its open or inside it.
+    pub exit_at_close: bool
+    pub entry_price: f64
+    pub exit_price: f64
+    pub shares: f64
+    pub fees: f64
+    pub pnl: f64
+    pub reason: ExitReason
+}
+
+/// Bars the position was open for. A signal or time exit fills at the open, so that bar isn't counted.
+pub fn Trade.bars(t: Trade) -> u64 {
+    let n = t.exit_bar - t.entry_bar
+    match t.reason {
+        .Signal | .MaxBars => n,
+        _ => n + 1,
+    }
+}
+
+@derive(Copy)
+pub struct DayPoint {
+    pub day: i64
+    pub equity: f64
+}
+
+pub struct SimResult {
+    pub trades: Vec<Trade>
+    /// Equity at the last bar of each day.
+    pub daily: Vec<DayPoint>
+    pub start_equity: f64
+    pub end_equity: f64
+    pub max_drawdown: f64
+    pub bars: u64
+    pub bars_held: u64
+    /// Entries that could not be taken, for example because one share cost too much.
+    pub skipped: u64
+    pub first_ts: i64
+    pub last_ts: i64
+    pub first_open: f64
+    pub last_close: f64
+}
+
+@derive(Copy)
+priv struct Position {
+    long: bool
+    bar: u64
+    price: f64
+    shares: f64
+    fee: f64
+    stop: f64
+    target: f64
+    /// Distance from entry to the first stop, for trailing.
+    gap: f64
+    best: f64
+}
+
+priv fn fee_for(r: Rules, price: f64, shares: f64) -> f64 {
+    r.fee_fill + r.fee_share * shares + r.fee_percent * price * shares
+}
+
+/// Where a stop or target sits for a fill at `price`, or NaN when there is none.
+@inline
+priv fn level_price(l: LevelCol, at: u64, price: f64, sign: f64, stop_gap: f64) -> f64 {
+    match l.kind {
+        .Off => std.f64.NAN,
+        .Percent => price * (1.0 + sign * l.value),
+        .Distance => price + sign * l.col[at],
+        .Price => l.col[at],
+        .R => price + sign * l.value * stop_gap,
+    }
+}
+
+priv fn shares_for(r: Rules, cash: f64, price: f64, stop_gap: f64) -> f64 {
+    let unit = price * (1.0 + r.fee_percent) + r.fee_share
+    let limit = (cash * r.max_leverage - r.fee_fill) / unit
+    let want: f64 = match r.sizing {
+        .PercentEquity(value) => (cash * value / 100.0 - r.fee_fill) / unit,
+        .Dollars(value) => (value - r.fee_fill) / unit,
+        .Shares(value) => value,
+        .RiskPercent(value) => cash * value / 100.0 / stop_gap,
+    }
+    let shares = if want < limit { want } else { limit }
+    if r.whole_shares { shares.floor() } else { shares }
+}
+
+/// First bar on or after day `from`.
+pub fn first_bar(day: [i64], from: i64) -> u64 {
+    for i in 0..day.len() { if day[i] >= from { return i } }
+    day.len()
+}
+
+/// Trade the bars whose market date is in `from..=to`. Earlier bars only warm up indicators.
+pub fn simulate(b: Bars, p: Plan, r: Rules, from: i64, to: i64) -> SimResult {
+    let day: [i64] = b.day
+    let start = first_bar(day, from)
+    let end = first_bar(day, to + 1)
+    let trades: Vec<Trade> = []
+    let daily: Vec<DayPoint> = []
+    let cash = r.capital
+    if start >= end {
+        return SimResult {
+            trades, daily, start_equity: cash, end_equity: cash, max_drawdown: 0.0, bars: 0, bars_held: 0,
+            skipped: 0, first_ts: 0, last_ts: 0, first_open: std.f64.NAN, last_close: std.f64.NAN,
+        }
+    }
+    let open: [f64] = b.open
+    let high: [f64] = b.high
+    let low: [f64] = b.low
+    let close: [f64] = b.close
+    let long_entry: [bool] = p.signals.long_entry
+    let long_exit: [bool] = p.signals.long_exit
+    let short_entry: [bool] = p.signals.short_entry
+    let short_exit: [bool] = p.signals.short_exit
+
+    let held = false
+    let pos = Position { long: true, bar: 0, price: 0.0, shares: 0.0, fee: 0.0, stop: std.f64.NAN, target: std.f64.NAN, gap: 0.0, best: 0.0 }
+    let want_exit = false
+    let exit_reason: ExitReason = .Signal
+    // 1 buys, -1 sells short, 0 does nothing at the next open.
+    let want_entry: i64 = 0
+    let peak = cash
+    let max_dd: f64 = 0.0
+    let bars_held: u64 = 0
+    let skipped: u64 = 0
+    let equity = cash
+
+    for i in start..end {
+        let last_of_day = i + 1 >= end || day[i + 1] != day[i]
+        // What closes the position in this bar, if anything.
+        let closing = false
+        let close_price: f64 = 0.0
+        let close_reason: ExitReason = .Signal
+        let limit_fill = false
+        let at_close = false
+
+        if held && want_exit {
+            closing = true
+            close_price = open[i]
+            close_reason = exit_reason
+        }
+        want_exit = false
+        if closing {
+            let sign: f64 = if pos.long { 1.0 } else { -1.0 }
+            let fill = close_price * (1.0 - sign * r.slippage)
+            let fee = fee_for(r, fill, pos.shares)
+            let pnl = sign * (fill - pos.price) * pos.shares - pos.fee - fee
+            cash += pnl
+            trades.push(Trade {
+                long: pos.long, entry_bar: pos.bar, exit_bar: i, exit_at_close: false, entry_price: pos.price,
+                exit_price: fill, shares: pos.shares, fees: pos.fee + fee, pnl, reason: close_reason,
+            })
+            held = false
+            closing = false
+        }
+
+        if want_entry != 0 && !held {
+            let is_long = want_entry > 0
+            let sign: f64 = if is_long { 1.0 } else { -1.0 }
+            let fill = open[i] * (1.0 + sign * r.slippage)
+            let sig = i - 1
+            let stop = if is_long { level_price(p.long_stop, sig, fill, -1.0, 0.0) } else { level_price(p.short_stop, sig, fill, 1.0, 0.0) }
+            let gap = sign * (fill - stop)
+            let target = if is_long { level_price(p.long_target, sig, fill, 1.0, gap) } else { level_price(p.short_target, sig, fill, -1.0, gap) }
+            let has_stop = if is_long { p.long_stop.kind != LevelKind.Off } else { p.short_stop.kind != LevelKind.Off }
+            let has_target = if is_long { p.long_target.kind != LevelKind.Off } else { p.short_target.kind != LevelKind.Off }
+            // A stop or target on the wrong side of the fill, or not known yet, makes the trade meaningless.
+            let sound = (!has_stop || gap > 0.0) && (!has_target || sign * (target - fill) > 0.0)
+            let shares: f64 = if sound && cash > 0.0 { shares_for(r, cash, fill, gap) } else { 0.0 }
+            if shares > 0.0 {
+                held = true
+                pos = Position { long: is_long, bar: i, price: fill, shares, fee: fee_for(r, fill, shares), stop, target, gap, best: fill }
+            } else {
+                skipped += 1
+            }
+        }
+        want_entry = 0
+
+        if held {
+            bars_held += 1
+            let fresh = pos.bar == i
+            if pos.long {
+                if !fresh && open[i] >= pos.target {
+                    closing = true
+                    close_price = open[i]
+                    close_reason = .Target
+                    limit_fill = true
+                } else if low[i] <= pos.stop {
+                    closing = true
+                    close_price = if open[i] < pos.stop { open[i] } else { pos.stop }
+                    close_reason = .Stop
+                } else if high[i] >= pos.target {
+                    closing = true
+                    close_price = pos.target
+                    close_reason = .Target
+                    limit_fill = true
+                }
+            } else {
+                if !fresh && open[i] <= pos.target {
+                    closing = true
+                    close_price = open[i]
+                    close_reason = .Target
+                    limit_fill = true
+                } else if high[i] >= pos.stop {
+                    closing = true
+                    close_price = if open[i] > pos.stop { open[i] } else { pos.stop }
+                    close_reason = .Stop
+                } else if low[i] <= pos.target {
+                    closing = true
+                    close_price = pos.target
+                    close_reason = .Target
+                    limit_fill = true
+                }
+            }
+            if !closing && ((r.close_at_session_end && last_of_day) || i + 1 == end) {
+                closing = true
+                at_close = true
+                close_price = close[i]
+                close_reason = if r.close_at_session_end && last_of_day { .SessionEnd } else { .EndOfData }
+            }
+            if closing {
+                let sign: f64 = if pos.long { 1.0 } else { -1.0 }
+                // A target is a limit order, so it fills at its price without slippage.
+                let slip: f64 = if limit_fill { 0.0 } else { r.slippage }
+                let fill = close_price * (1.0 - sign * slip)
+                let fee = fee_for(r, fill, pos.shares)
+                let pnl = sign * (fill - pos.price) * pos.shares - pos.fee - fee
+                cash += pnl
+                trades.push(Trade {
+                    long: pos.long, entry_bar: pos.bar, exit_bar: i, exit_at_close: at_close, entry_price: pos.price,
+                    exit_price: fill, shares: pos.shares, fees: pos.fee + fee, pnl, reason: close_reason,
+                })
+                held = false
+            } else if r.trailing {
+                // The new stop only counts from the next bar, since this bar's range has been used.
+                if pos.long {
+                    if high[i] > pos.best { pos.best = high[i] }
+                    if pos.best - pos.gap > pos.stop { pos.stop = pos.best - pos.gap }
+                } else {
+                    if low[i] < pos.best { pos.best = low[i] }
+                    if pos.best + pos.gap < pos.stop { pos.stop = pos.best + pos.gap }
+                }
+            }
+        }
+
+        equity = cash
+        if held {
+            let sign: f64 = if pos.long { 1.0 } else { -1.0 }
+            equity += sign * (close[i] - pos.price) * pos.shares - pos.fee
+        }
+        if equity > peak { peak = equity }
+        let dd = 1.0 - equity / peak
+        if dd > max_dd { max_dd = dd }
+        if last_of_day { daily.push(DayPoint { day: day[i], equity }) }
+
+        // Signals at this close become orders for the next open.
+        if r.close_at_session_end && last_of_day { continue }
+        let wants_long = long_entry[i]
+        let wants_short = short_entry[i]
+        if held {
+            let reverse = if pos.long { wants_short } else { wants_long }
+            if reverse || (if pos.long { long_exit[i] } else { short_exit[i] }) {
+                want_exit = true
+                exit_reason = .Signal
+            } else if r.max_bars > 0 && i + 1 - pos.bar >= r.max_bars {
+                want_exit = true
+                exit_reason = .MaxBars
+            }
+            if !reverse { continue }
+        }
+        if wants_long != wants_short {
+            let closes = b.minute[i] + (b.close_ts[i] - b.ts[i]) / 60000
+            if closes >= r.enter_from && closes <= r.enter_to { want_entry = if wants_long { 1 } else { -1 } }
+        }
+    }
+    SimResult {
+        trades, daily, start_equity: r.capital, end_equity: equity, max_drawdown: max_dd, bars: end - start, bars_held,
+        skipped, first_ts: b.ts[start], last_ts: b.close_ts[end - 1], first_open: open[start], last_close: close[end - 1],
+    }
+}

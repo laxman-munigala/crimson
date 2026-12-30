@@ -1,0 +1,48 @@
+{
+  "$schema": "../docs/strategy.schema.json",
+  "name": "VWAP cross with hourly trend",
+  "description": "Buy when price crosses above VWAP while the last completed hour closed above its 20-hour average.",
+  "tickers": [
+    "NVDA"
+  ],
+  "timeframe": "5m",
+  "from": "2026-11-05",
+  "indicators": {
+    "vwap": {
+      "type": "vwap"
+    },
+    "hour_close": {
+      "type": "sma",
+      "period": 1,
+      "timeframe": "1h"
+    },
+    "hour_trend": {
+      "type": "ema",
+      "period": 20,
+      "timeframe": "1h"
+    },
+    "atr": {
+      "type": "atr",
+      "period": 14
+    }
+  },
+  "entry": {
+    "all": [
+      "close crosses_above vwap",
+      "hour_close > hour_trend"
+    ]
+  },
+  "exit": "close crosses_below vwap",
+  "stop": {
+    "distance": "2 * atr"
+  },
+  "size": {
+    "risk_percent": 0.5,
+    "max_leverage": 1
+  },
+  "entry_window": {
+    "from": "09:45",
+    "to": "15:30"
+  },
+  "close_at_session_end": true
+}

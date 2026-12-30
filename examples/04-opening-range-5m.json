@@ -1,0 +1,57 @@
+{
+  "$schema": "../docs/strategy.schema.json",
+  "name": "Opening range breakout",
+  "description": "Trade the first break of the first 30 minutes, in either direction, risking 1% with a target of twice the risk.",
+  "tickers": [
+    "TSLA"
+  ],
+  "timeframe": "5m",
+  "indicators": {
+    "range": {
+      "type": "opening_range",
+      "minutes": 30
+    },
+    "volume_ratio": {
+      "type": "relative_volume",
+      "period": 20
+    }
+  },
+  "long": {
+    "entry": {
+      "all": [
+        "close crosses_above range.high",
+        "volume_ratio > 1.2"
+      ]
+    },
+    "stop": {
+      "price": "range.low"
+    }
+  },
+  "short": {
+    "entry": {
+      "all": [
+        "close crosses_below range.low",
+        "volume_ratio > 1.2"
+      ]
+    },
+    "stop": {
+      "price": "range.high"
+    }
+  },
+  "target": {
+    "r": 2
+  },
+  "size": {
+    "risk_percent": 1,
+    "max_leverage": 2
+  },
+  "costs": {
+    "slippage_percent": 0.02,
+    "commission_per_share": 0.005
+  },
+  "entry_window": {
+    "from": "10:00",
+    "to": "14:00"
+  },
+  "close_at_session_end": true
+}
