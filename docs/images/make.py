@@ -30,7 +30,7 @@ def highlight(x, y, s, size):
 
 
 def seconds(x):
-    return f"{x:.2f} s" if x < 10 else f"{x:.0f} s"
+    return f"{x:.2f} s" if x < 10 else f"{x:.1f} s"
 
 
 def megabytes(x):

@@ -1,6 +1,6 @@
 <p><img src="docs/images/header.svg" alt="Crimson: backtest trading strategies on your own data, in milliseconds. Written in Blood." width="100%"></p>
 
-**Crimson** is a backtesting framework written in **[Blood](https://github.com/anomalyco/blood)**. Its command is `bt`. Bring your own
+**Crimson** is a backtesting framework written in **[Blood](https://blood-lang.org/)**. Its command is `bt`. Bring your own
 prices and rules. It has one goal: show that Blood can beat the proven Python frameworks on speed, memory and size, with the same results.
 
 **[See it at crimson.laxmanhub.com](https://crimson.laxmanhub.com/)**
@@ -11,13 +11,13 @@ prices and rules. It has one goal: show that Blood can beat the proven Python fr
 
 ## Fast and small
 
-<p><img src="docs/images/benchmark.svg" alt="Testing 1,000 settings: Crimson took 0.17 seconds and 186 MB, and is 1.2 MB on disk. vectorbt took 39 seconds and 1,426 MB, and is 628 MB. backtesting.py took 80 seconds and 2,641 MB, and is 155 MB." width="100%"></p>
+<p><img src="docs/images/benchmark.svg" alt="Testing 1,000 settings: Crimson took 0.17 seconds and 186 MB, and is 1.2 MB on disk. vectorbt took 38.8 seconds and 1,426 MB, and is 628 MB. backtesting.py took 79.8 seconds and 2,641 MB, and is 155 MB." width="100%"></p>
 
 - 🩸 **225 times as fast as vectorbt** and **463 times as fast as backtesting.py** at testing 1,000 settings.
-- 🩸 **An eighth of vectorbt's memory**, and one **1.2 MB** program instead of 68 Python packages.
+- 🩸 **About an eighth (~1/8) of vectorbt's memory**, and one **1.2 MB** program instead of 68 Python packages.
 - 🩸 **Same answers.** Trades and returns are [checked against both](docs/validation.md).
 
-Crimson uses every core and vectorbt uses one. On one core, Crimson is still 37 times as fast as vectorbt. This is one strategy on one
+Crimson and backtesting.py use every core, while vectorbt uses one. On one core, Crimson is still 37 times as fast as vectorbt. This is one strategy on one
 laptop: see [how it was measured](docs/benchmarks.md), or run it yourself.
 
 ## How it works
@@ -26,7 +26,7 @@ laptop: see [how it was measured](docs/benchmarks.md), or run it yourself.
 
 ## Try it
 
-On Ubuntu 24.04 or newer, install what it needs first. For a Mac, see the [guide](docs/guide.md#set-up). Sample prices are included.
+Tested on 64-bit Intel/AMD Linux (Ubuntu 24.04 or newer); Apple silicon setup is in the [guide](docs/guide.md#set-up) (not yet tested on macOS). Sample prices are included.
 
 ```bash
 sudo apt install clang curl python3-venv
@@ -34,6 +34,18 @@ sudo apt install clang curl python3-venv
 scripts/setup.sh                                                  # install Blood here and build bin/bt
 scripts/backtest.sh examples/01-ema-cross-daily.json              # one backtest, with an HTML report
 bin/bt sweep examples/07-ema-sweep-1m.json --data testdata        # 1,000 backtests, ranked
+```
+
+The sweep prints the top settings ranked by Sharpe (on the November 2026 SPY sample):
+
+```text
+EMA cross  (1m, SPY)
+1000 combinations, 0 removed by "where", 0 with too few trades. Best sharpe first.
+
+fast  slow  Return %  Sharpe  Max DD %  Trades  Profit factor
+  45   420      1.52    1.59      3.47      10           1.50
+  45   430      1.50    1.57      3.31       9           1.52
+  35   570      1.46    1.55      3.09       9           1.54
 ```
 
 ## Use your own
